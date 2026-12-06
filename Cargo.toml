@@ -10,5 +10,3 @@ resolver = "2"
 [profile.release]
 opt-level = 3
 
-[build]
-target-dir = "../mantis-wgpu-target"

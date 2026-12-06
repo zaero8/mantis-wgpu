@@ -1,0 +1,2 @@
+[build]
+target-dir = "../mantis-wgpu-target"
