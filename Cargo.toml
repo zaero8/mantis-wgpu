@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/mantis_world",
+    "crates/mantis_cpu_renderer",
+    "crates/mantis_lab",
+]
+default-members = ["crates/mantis_lab"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+
+[build]
+target-dir = "../mantis-wgpu-target"

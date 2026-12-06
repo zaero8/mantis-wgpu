@@ -1,0 +1,7 @@
+[package]
+name = "mantis_cpu_renderer"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.70"
+
+[dependencies]
