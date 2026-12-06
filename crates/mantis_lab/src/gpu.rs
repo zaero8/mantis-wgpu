@@ -1,8 +1,8 @@
 //! Native Vulkan buffer transport with a scripted Rust controller.
 
 use crate::controller::{
-    encode_sensor, scripted_intent, IntentPacket, ProtocolError, SensorFrame, INTENT_BYTES,
-    SENSOR_BYTES, SENSOR_HEADER_BYTES,
+    encode_sensor_for, scripted_intent, IntentPacket, ProtocolError, SensorFrame, SensorResolution,
+    INTENT_BYTES, SENSOR_HEADER_BYTES,
 };
 use std::{error::Error, fmt, sync::mpsc, time::Duration};
 
@@ -53,24 +53,17 @@ pub struct GpuStub {
     next_slot: usize,
     intention: wgpu::Buffer,
     readback: wgpu::Buffer,
-    input: [u8; SENSOR_BYTES],
+    input: Vec<u8>,
+    resolution: SensorResolution,
 }
 
 impl GpuStub {
     pub fn connect() -> Result<Self, GpuError> {
-        // This crate enables the Vulkan backend and uses no display surface.
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .map_err(|error| GpuError::Adapter(error.to_string()))?;
-        let info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("Mantis controller"),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            ..Default::default()
-        })).map_err(|error| GpuError::Device(error.to_string()))?;
+        Self::connect_for(SensorResolution::Baseline)
+    }
+
+    pub fn connect_for(resolution: SensorResolution) -> Result<Self, GpuError> {
+        let (instance, info, device, queue) = connect_device(4)?;
 
         let make_buffer = |label, size: usize, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -83,8 +76,8 @@ impl GpuStub {
         let exchange = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
         let sensor_slots = [
-            make_buffer("Mantis sensor A", SENSOR_BYTES, exchange),
-            make_buffer("Mantis sensor B", SENSOR_BYTES, exchange),
+            make_buffer("Mantis sensor A", resolution.packet_bytes(), exchange),
+            make_buffer("Mantis sensor B", resolution.packet_bytes(), exchange),
         ];
         let intention = make_buffer("Mantis intention", INTENT_BYTES, exchange);
         let readback = make_buffer(
@@ -94,7 +87,7 @@ impl GpuStub {
         );
         Ok(Self {
             _instance: instance, info, device, queue, sensor_slots, next_slot: 0,
-            intention, readback, input: [0; SENSOR_BYTES],
+            intention, readback, input: vec![0; resolution.packet_bytes()], resolution,
         })
     }
 
@@ -104,7 +97,7 @@ impl GpuStub {
 
     pub fn exchange(&mut self, sensor: SensorFrame<'_>) -> Result<IntentPacket, GpuError> {
         let tick = sensor.state_tick;
-        encode_sensor(sensor, &mut self.input)?;
+        encode_sensor_for(self.resolution, sensor, &mut self.input)?;
         let script = scripted_intent(tick).encode();
         let current = &self.sensor_slots[self.next_slot];
         self.queue.write_buffer(current, 0, &self.input);
@@ -119,36 +112,84 @@ impl GpuStub {
         );
         let submission = self.queue.submit([encoder.finish()]);
 
-        let slice = self.readback.slice(..);
-        let (sender, receiver) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        if let Err(error) = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(10)),
-        }) {
-            self.readback.unmap();
-            return Err(GpuError::Poll(format!("{error:?}")));
-        }
-        let mapping = receiver.try_recv().map_err(|_| GpuError::MissingCallback)
-            .and_then(|result| result.map_err(|error| GpuError::Map(error.to_string())));
-        if let Err(error) = mapping {
-            self.readback.unmap();
-            return Err(error);
-        }
-
-        let view = slice.get_mapped_range();
-        let outcome = if view[INTENT_BYTES..PROBE_END] == self.input[..INPUT_PROBE_BYTES] {
-            IntentPacket::decode(&view[..INTENT_BYTES], tick).map_err(GpuError::from)
+        let bytes = read_device_result::<READBACK_BYTES>(&self.device, &self.readback, submission)?;
+        let outcome = if bytes[INTENT_BYTES..PROBE_END] == self.input[..INPUT_PROBE_BYTES] {
+            IntentPacket::decode(&bytes[..INTENT_BYTES], tick).map_err(GpuError::from)
         } else {
             Err(GpuError::InputMismatch)
         };
-        drop(view);
-        self.readback.unmap();
         if outcome.is_ok() {
             self.next_slot ^= 1;
         }
         outcome
     }
+}
+
+pub(crate) fn connect_device(
+    storage_buffers: u32,
+) -> Result<(wgpu::Instance, wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), GpuError> {
+    // This crate enables the Vulkan backend and uses no display surface.
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .map_err(|error| GpuError::Adapter(error.to_string()))?;
+    let info = adapter.get_info();
+    let limits = wgpu::Limits::downlevel_defaults();
+    if adapter.limits().max_storage_buffers_per_shader_stage < storage_buffers {
+        return Err(GpuError::Device(format!(
+            "adapter needs {storage_buffers} storage buffers per shader stage",
+        )));
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("Mantis controller"),
+        required_limits: wgpu::Limits { max_storage_buffers_per_shader_stage: storage_buffers, ..limits },
+        ..Default::default()
+    })).map_err(|error| GpuError::Device(error.to_string()))?;
+    Ok((instance, info, device, queue))
+}
+
+pub(crate) fn read_device_result<const N: usize>(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+) -> Result<[u8; N], GpuError> {
+    with_device_readback(device, buffer, submission, |view| {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(view);
+        bytes
+    })
+}
+
+pub(crate) fn with_device_readback<T>(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Result<T, GpuError> {
+    let slice = buffer.slice(..);
+    let (sender, receiver) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    if let Err(error) = device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(10)),
+    }) {
+        buffer.unmap();
+        return Err(GpuError::Poll(format!("{error:?}")));
+    }
+    let mapping = receiver.try_recv().map_err(|_| GpuError::MissingCallback)
+        .and_then(|result| result.map_err(|error| GpuError::Map(error.to_string())));
+    if let Err(error) = mapping {
+        buffer.unmap();
+        return Err(error);
+    }
+
+    let view = slice.get_mapped_range();
+    let result = read(&view);
+    drop(view);
+    buffer.unmap();
+    Ok(result)
 }

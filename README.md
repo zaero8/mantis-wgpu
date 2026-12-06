@@ -1,56 +1,85 @@
-# Project Mantis · BSP29 and wgpu controller pipeline
+# Project Mantis
 
-This workspace extends the earlier headless Aogera EVO port. It adds a native Vulkan/wgpu connection, a Rust controller stub, and a direct BSP29 map-loading path. The original calibration program and CPU renderer remain available.
+Project Mantis is a headless simulation based on simplified Rust port of Aogera EVO game engine. A synthetic organism receives grayscale images and its achieved body motion. A leaky integrate-and-fire (LIF) neuron controller running in WGSL emits movement intentions. The CPU advances the 3D world, resolves collision, and records reference measurements for the supervisor.
 
-## Run the corridor
+The default run uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. See GPU_RENDERer.md in documentation folder for more details about BSP29 loader, render passes, sensor interface, and measured performance.
 
-Use a Rust toolchain with Cargo and a native linker. The workspace pins wgpu 27.0.1, which declares Rust 1.88 as its minimum. The first Cargo build fetches wgpu and its dependencies. The GPU executable needs a working Vulkan implementation.
+## Run the baseline
+
+Use Cargo, a native linker, and a Vulkan-capable driver. Tested with wgpu 27.0.1 and rustc 1.97.1 with Rust 1.88 as minimum. The first build fetches dependencies.
+
+```sh
+cargo run --release -p mantis_lab --bin mantis_pipeline -- --out ../mantis-baseline
+```
+
+The command runs **48 fixed ticks** in the built-in calibration room. It prints the adapter, calibration results, and the average time per tick. Running without `--out` writes to `frames`. Use separate output directories when comparing runs because a new run overwrites same-named files in its output directory.
+
+| Output | Contents |
+| --- | --- |
+| `start.pgm`, `final.pgm` | The initial and final grayscale views |
+| `trial.csv` | The originating and completed tick, selected intention, achieved body motion, and the CPU evaluator's center-ray depth |
+| `lif_predictions.csv` | The LIF status and depth estimate, reference depth, and feedback flag for each observation tick |
+
+In the recorded RX 580 baseline, the full loop averaged **0.285 ms per tick**. Calibration returned estimates for **144 of 144 held-out planar probes**, with a mean absolute error of **13.00 map units**. In the live trial, the organism held at **20 map units** from the wall with zero blocked forward commands. The calibration score describes the planar test set. The live CSVs record the resulting behavior.
+
+## Compare configurations
+
+Pass `--renderer cpu` to run the baseline with the CPU point-ray renderer. Both calibration renderers use the same deterministic, world-anchored wall pattern. For a resolution or population comparison, hold the other settings fixed and use a separate output directory for each run.
+
+```sh
+cargo run --release -p mantis_lab --bin mantis_pipeline -- \
+  --sensor 513x257 --neurons 384 --out ../mantis-raster-384
+cargo run --release -p mantis_lab --bin mantis_pipeline -- \
+  --renderer cpu --out ../mantis-cpu-baseline
+```
+
+| Option | Values and defaults |
+| --- | --- |
+| `--sensor` | `65x33`, `129x65`, or `513x257` (default) |
+| `--neurons` | `384`, `768`, `1536`, `8192` (default), or `128k` (129,024) |
+| `--renderer` | `gpu` (default for LIF) or `cpu` |
+| `--ticks` | Positive tick count, default 48 |
+| `--lif-feedback` | Enable online supervisor feedback in the LIF calibration room |
+
+The three sensor sizes share the same field of view and center pixel. At 513 × 257, the 384- and 8,192-neuron presets sample every fourth pixel along each axis, for a 129 × 65 motion grid. The 8,192-neuron preset uses a 16 × 8 tile grid and eight self-motion channels per motion detector. The `128k` preset requires 513 × 257 and uses a 257 × 129 motion grid. Its three tile grids are 16 × 8, 32 × 16, and 64 × 32.
+
+The scripted corridor is available with an explicit controller selection.
+
+```sh
+cargo run --release -p mantis_lab --bin mantis_pipeline -- \
+  --controller scripted --out corridor_frames
+```
+
+The scripted controller defaults to CPU rendering at 65 × 33 and walks forward with periodic strafes and waits. The original four-frame CPU example runs independently.
+
+```sh
+cargo run --release -p mantis_lab --bin mantis_lab --no-default-features -- frames
+```
+
+
+## How the controller uses vision
+
+At startup, Rust fits the linear depth readout on deterministic planar image pairs and reports held-out depth error and coverage. The calibration room uses four-map-unit lateral probes. During a run, WGSL derives motion features, integrates the LIF neurons, and chooses an intention. The policy advances when the estimated depth exceeds 32 map units and holds when the estimate reaches that threshold or two probes fail.
+
+The stop threshold applies to the controller's estimate. The actual distance can differ, as it did in the baseline trial. At 513 × 257, the motion detectors use offsets of 8, 16, 32, and 64 pixels. A four-unit probe at 24 map units shifts a frontal wall by about 85 pixels, past the largest detector offset.
+
+Online feedback is off by default. When enabled in the calibration room, the CPU evaluator supplies a normalized residual after scoring a valid probe. The observation still consists of luminance and achieved motion. The supervisor retains access to exact depth and world state.
+
+## Workspace and verification
+
+| Crate | Responsibility |
+| --- | --- |
+| `mantis_world` | BSP29 collision and point queries, spawn admission, typed actions, and fixed-tick transitions |
+| `mantis_cpu_renderer` | Reference point-ray rendering and grayscale frames |
+| `mantis_wgpu_renderer` | Static BSP29 scene preparation and headless indexed rasterization |
+| `mantis_lab` | Arena, sensor, controller, evaluator, and trial output integration |
 
 ```sh
 cargo test --release --workspace
-cargo run --release -p mantis_lab --bin mantis_pipeline -- --out corridor_frames
+cargo test --release -p mantis_lab --test lif_vulkan -- --ignored
+cargo test --release -p mantis_lab --test raster_vulkan -- --ignored
 ```
 
-The executable prints the actual adapter, backend, and device type. It uses the bundled corridor for 48 fixed ticks and writes `start.pgm`, `final.pgm`, and `trial.csv`. The CSV records the originating and completed tick, the intention, achieved body-relative movement, and the CPU evaluator's center-ray depth. The scripted controller walks forward with periodic strafes and waits. This exercises command transport and collision before adding a neural shader.
+The two ignored suites need a Vulkan adapter. They cover inference and feedback, CPU and GPU calibration image agreement, baked materials, and the 8,192-neuron raster path.
 
-The original four-frame calibration still runs with the old command. It can also run without GPU initialization.
-
-```sh
-cargo run --release -p mantis_lab -- frames
-```
-
-## Load an existing map
-
-```sh
-cargo run --release -p mantis_lab --bin mantis_pipeline -- --map /path/to/map.bsp --ticks 60 --out map_frames
-```
-
-Use an extracted BSP29 file. The loader locates a usable `info_player_start` and converts Quake coordinates to EVO's Y-up convention. If the map lacks a supported spawn, use `--spawn X Y Z YAW_DEG` in EVO coordinates. This is the hull-1 body origin, 24 map units above the feet. Spawn admission checks that the body origin is free. The CLI admits up to 64 MiB per map.
-
-For a map with inline models, add `--world-only` if a deliberate world-model projection is suitable for the trial. That mode omits all inline submodels, including doors and brush entities, from both collision and imagery. The executable reports how many it omitted. By default the loader rejects such maps so a door or target cannot silently disappear. For a new experimental corridor, bake the solid targets into `worldspawn`.
-
-The raw-world path supports BSP29 world hull 1, model 0's point tree, and spawn entities. Both point and body queries use solid occupancy. Liquid and sky contents receive no special physics or visual effects. Luminance is a world-anchored procedural pattern. PAK loading, classic texture/lightmap rendering, active inline movers, and articulated limb animation are outside this increment.
-
-### Bundled corridor
-
-The original fixture contains three thin, solid humanoid silhouettes built from boxes. The point tree describes the visible geometry and its compiled hull 1 includes the standing body clearance. The authoring script `tools/build_corridor.py` regenerates the file without external assets. This fixture supplies point and collision data for Mantis. To make ordinary editable map content, [ericw-tools qbsp](https://ericwa.github.io/ericw-tools/doc/qbsp.html) compiles Quake MAP source to BSP. Retain the compiled clip hulls.
-
-## Execution and ownership
-
-| Layer | Role |
-| --- | --- |
-| `mantis_world` | Reads the relevant BSP lumps once. Collision and point queries share decoded planes. It validates reachable roots and owns immutable geometry, spawn admission, the typed action catalog, and fixed-tick transitions. |
-| `mantis_cpu_renderer` | The existing sensor library. It consumes a point-query adapter using its `Raycaster` API and publishes grayscale frames through `SensorRenderer`. |
-| `mantis_lab` | Binds the sensor to the authoritative eye pose. It packages the frame, drives the wgpu exchange, decodes intentions, and keeps exact depth and world information on the supervisor path. The lab's `gpu-stub` feature is enabled by default. |
-
-`mantis_pipeline` captures the initial view, exchanges a packet with wgpu, converts the validated intention to `Action`, and calls `Observer::advance`. At the next tick it sends the new view and the motion that actually produced it. The scripted intention is calculated in Rust. A real wgpu submission copies the intention and an input probe to a staging buffer. The host verifies the returned sensor header and first four luminance bytes, and rejects stale tick IDs and unknown intention codes before advancing. Two device sensor buffers retain the latest frame and its predecessor. The current one-tick exchange waits for a bounded readback and uses no WGSL shaders.
-
-The sensor packet uses a 32-byte little-endian header, followed by 65 × 33 grayscale bytes and alignment padding. The header contains the observation tick as two little-endian u32 words, image dimensions, and four f32 values for achieved forward, up, right translation and yaw change. The initial packet uses zero motion. No BSP geometry, absolute pose, or reference depth is written to the sensor buffers.
-
-A later WGSL backend can bind these slots as inputs and write a 16-byte intention packet with the source tick, a code, and a reserved word. `mantis_world` will still resolve the result as an ordinary typed action. The stub loops sequentially over one organism for this transport test.
-
-## Source and verification
-
-The loading and ownership model follows EVO 0.5.8 revision `8067f5e14281123416b1e82776ae284dc2ee591e`, especially `lib/engine/bsp29.ml`, `bsp29_entities.ml`, `bsp29_validation.ml`, `bsp29_sight.ml`, and the authored player-start path in `lib/game/content/authored_level.ml`. The file layout and hull numbering can be cross-checked against the [original Quake source](https://github.com/id-Software/Quake/tree/master/WinQuake). The GPU connection uses the published [wgpu release](https://docs.rs/crate/wgpu/27.0.1).
-
-The included Rust checks cover authored starts, strict and world-only model admission, separate point and body hits, packet layout and intention validation. The earlier retained movement replays are still included. Independent Python checks reproduced the 650 movement reference ticks and verified that the corridor body stops at x = 63.96875 while point geometry begins at x = 80. Cargo was unavailable in the authoring environment. The Rust build and Vulkan execution need verification on the target machine.
+[Original Quake source](https://github.com/id-Software/Quake/tree/master/WinQuake).

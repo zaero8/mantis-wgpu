@@ -1,0 +1,13 @@
+[package]
+name = "mantis_wgpu_renderer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[dependencies]
+mantis_cpu_renderer = { path = "../mantis_cpu_renderer" }
+
+[dependencies.wgpu]
+version = "=27.0.1"
+default-features = false
+features = ["std", "parking_lot", "vulkan", "wgsl"]

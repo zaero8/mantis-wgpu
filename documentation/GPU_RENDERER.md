@@ -1,0 +1,96 @@
+# Project Mantis GPU renderer
+
+The Mantis GPU renderer turns a static Quake BSP29 world and an eye pose into a grayscale sensor frame. It runs headless on the same wgpu device and queue as the WGSL LIF controller. The default experiment renders **513 × 257** pixels at a focal length of **512 pixels** and uses **8,192 LIF neurons**. That controller samples a **129 × 65** grid from the resulting image.
+
+## Run it
+
+Run from the Mantis workspace root with a Rust toolchain and a working Vulkan driver.
+
+```sh
+cargo run --release -p mantis_lab --bin mantis_pipeline -- --out ../mantis-raster-baseline
+```
+
+This runs 48 ticks in the bundled calibration room. To compare the same experiment with the CPU ray renderer, pass `--renderer cpu` and use a different output directory. For a compact GPU input with the same angular sample locations as the default LIF population, pass `--sensor 129x65`.
+
+This command loads a static world from an extracted BSP29 map.
+
+```sh
+cargo run --release -p mantis_lab --bin mantis_pipeline -- \
+  --controller lif --renderer gpu --map /path/to/map.bsp \
+  --palette /path/to/gfx/palette.lmp --out ../mantis-raster-map
+```
+
+The palette is optional and, when supplied, must be a 768-byte Quake RGB palette. Without it, embedded mip texture indices use a grayscale ramp. `--world-only` explicitly omits inline brush models from rendering and collision. Use it when the world geometry alone is a valid test scene. If the map lacks a usable player start, use `--spawn X Y Z YAW_DEG` in EVO's Y-up coordinates.
+
+## Scene preparation
+
+1. **Decode the static world.** The loader reads the model 0 face range and validates the render lumps. It reconstructs polygons from signed surfedges, triangulates the convex faces, and converts positions from Quake coordinates to the same Y-up convention used by the CPU world. Collision and supervisor depth queries use their own BSP point and body hulls.
+2. **Prepare materials and lighting.** Base UVs come from the BSP texture axes and offsets. The loader converts the embedded mip levels to luminance and uploads them as sampled textures. Missing texture data uses a flat grayscale material. The first baked lightmap style is packed into 1,024 × 1,024 grayscale atlas pages with replicated one-texel borders. Faces without a lightmap sample a white texel. The baked-light shader multiplies base luminance by lightmap luminance.
+3. **Upload once per map.** The renderer uploads the indexed triangle mesh, base textures, and lightmap pages. Index ranges are ordered by material and lightmap page. Each surface keeps its face ID, index range, and bounding sphere for visibility and batching.
+
+Calibration uses a shader-generated wall pattern shared with the CPU reference. The fixture generator, `tools/build_raster_fixture.py`, adds six renderable faces to the original calibration room and preserves the point and clip geometry. The GPU path needs renderable faces. The CPU ray renderer can still use the original face-free calibration and corridor BSPs.
+
+## Visibility and drawing
+
+The camera's BSP leaf selects a potentially visible set (PVS). The CPU decompresses the leaf's PVS row when the camera changes leaves and caches the resulting list of visible surfaces. Faces referenced by multiple leaves appear once. Missing or unusable visibility data falls back to all world surfaces. Pass `--no-pvs` to force that path during a comparison.
+
+Each observation culls candidate surfaces against the camera frustum. Contiguous visible index ranges with the same material and lightmap page are merged into direct indexed draws. This keeps static geometry resident and reduces per-view submission work. The current path uses CPU visibility and draw preparation.
+
+The render pass writes one luminance channel to an `R8Unorm` texture. A private `Depth24Plus` attachment resolves which surface is visible and is discarded after the pass. It serves only the rasterizer. The supervisor's reference depth comes from an independent CPU query.
+
+## Tick and data flow
+
+```mermaid
+flowchart TD
+    State["CPU world snapshot"] --> View["wgpu raster pass"]
+    State --> Eval["CPU depth evaluator"]
+    View --> Lif["WGSL LIF passes"]
+    History["Previous image and achieved motion"] --> Lif
+    Lif --> Step["CPU validation and world step"]
+    Eval --> Logs["Trial and prediction logs"]
+    Step --> Logs
+```
+
+The lab takes the eye pose from the committed world snapshot and uploads a camera uniform to the renderer. The controller receives a separate 32-byte observation header with the tick, image dimensions, and achieved forward, up, and sideways displacement plus yaw change. Its other inputs are the current and previous grayscale textures.
+
+The raster pass, feature extraction, LIF integration, and intention readout are recorded in order for one queue submission. The two image slots alternate between current and previous. The CPU renderer uses the same controller interface by uploading grayscale pixels into the current slot. On the GPU path the raster pass writes that slot directly.
+
+The host reads a **32-byte result** each tick. It contains the tick-bound intention, inverse-depth readout, and status. The host converts a valid readout to an estimated distance. The CLI copies full image data for its start and final PGM screenshots, outside the timed tick loop. The host validates the returned tick before advancing physics. A readback error ends the run before applying that tick's intention.
+
+The LIF API can save device-local checkpoints for sibling trials. A checkpoint stores the latest image, neuron state, and motor phase. Restore it alongside the corresponding CPU world snapshot. A weight update or replacement raster scene invalidates earlier checkpoints.
+
+## Measured on the RX 580
+
+These are recorded 48-tick calibration-room runs on an AMD Radeon RX 580 with RADV Vulkan. The room has six world faces. The runs averaged one draw and about 8.7 submitted triangles per tick.
+
+| Sensor | LIF neurons | Raster + controller exchange | Full loop |
+| --- | ---: | ---: | ---: |
+| 129 × 65 | 384 | 0.594 ms | 0.600 ms |
+| 513 × 257 | 384 | 0.676 ms | 0.682 ms |
+| 513 × 257 | 8,192 | 0.281 ms | 0.285 ms |
+
+The combined exchange includes raster preparation, GPU execution, and the controller readback wait. The full loop also includes CPU simulation, supervisor queries, and journal writes. Calibration startup and PGM capture are outside those measurements. The 384- and 8,192-neuron timings came from different builds. The table records the observed runs and leaves the isolated cost of changing neuron count unresolved. Larger maps should be measured on a fixed camera path before making throughput estimates.
+
+When investigating performance, first compare the **full loop**, **raster + controller exchange**, and **draw and triangle counts**. Use the same executable, map, population, tick count, and output settings when changing resolution. Use `--no-pvs` to evaluate how much the map's visibility data reduces the candidate set.
+
+## Compatibility and extension points
+
+| Area | Current implementation |
+| --- | --- |
+| Maps | Extracted BSP29, static world model, authored spawn or explicit pose |
+| Textures and light | Embedded mip textures, optional external RGB palette, first baked lightmap style |
+| Sky and liquids | Opaque material rendering |
+| Brush models | Explicit world-only projection is available. Moving doors and lifts require a simulation transform shared by rendering and collision. |
+| Asset and format extensions | PAK loading, model formats such as MDL, BSP2, and dynamic light styles remain future work. |
+| GPU scaling | Direct indexed draws are the baseline. GPU culling and indirect submission are candidates when profiles show a world-geometry or submission bottleneck. |
+
+The implementation spans three entry points. `Scene::from_bsp29` in `crates/mantis_wgpu_renderer/src/bsp.rs` prepares render data. `RasterRenderer::record` in `crates/mantis_wgpu_renderer/src/lib.rs` records one view into a caller-provided texture. `LifGpu::exchange_raster` in `crates/mantis_lab/src/lif_gpu.rs` orders that pass with the neural passes and handles readback. The current camera uniform and depth attachment are reused, so each renderer records one view per submission.
+
+## Verify the renderer
+
+```sh
+cargo test --release --workspace
+cargo test --release -p mantis_lab --test raster_vulkan -- --ignored
+```
+
+The Vulkan tests compare CPU and GPU calibration images at the same poses, exercise baked-light shading, and check that a 513 × 257 raster frame drives the 8,192-neuron controller. The recorded baseline's start and final PGM frames agreed with the numerical wall reference within one grayscale level per pixel. The trial logs also confirm that the controller stopped at 20 map units without blocked forward movement.

@@ -12,8 +12,13 @@ use std::{error::Error, fmt, sync::Arc};
 pub use mantis_cpu_renderer::GrayFrame;
 
 pub mod controller;
+pub mod lif;
+#[cfg(feature = "gpu-stub")]
+pub mod lif_gpu;
 #[cfg(feature = "gpu-stub")]
 pub mod gpu;
+#[cfg(feature = "gpu-stub")]
+pub use mantis_wgpu_renderer as raster;
 
 #[derive(Debug)]
 pub enum LabError {
@@ -83,6 +88,10 @@ impl Arena {
 
     pub fn map_info(&self) -> MapInfo {
         self.scene.info()
+    }
+
+    pub fn source_bytes(&self) -> &[u8] {
+        self.scene.source_bytes()
     }
 
     fn raycaster(&self) -> WorldRaycaster<'_> {

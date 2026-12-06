@@ -2,6 +2,7 @@
 members = [
     "crates/mantis_world",
     "crates/mantis_cpu_renderer",
+    "crates/mantis_wgpu_renderer",
     "crates/mantis_lab",
 ]
 default-members = ["crates/mantis_lab"]

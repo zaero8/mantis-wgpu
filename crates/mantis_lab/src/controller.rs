@@ -11,6 +11,62 @@ pub const PIXEL_BYTES: usize = (FRAME_WIDTH * FRAME_HEIGHT) as usize;
 pub const SENSOR_BYTES: usize = (SENSOR_HEADER_BYTES + PIXEL_BYTES + 3) & !3;
 pub const INTENT_BYTES: usize = 16;
 
+/// Pinhole grids with the same angular field of view. Each has a
+/// central pixel on the optical axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SensorResolution {
+    #[default]
+    Baseline,
+    Compact,
+    High,
+}
+
+impl SensorResolution {
+    pub const fn dimensions(self) -> [u32; 2] {
+        match self {
+            Self::Baseline => [FRAME_WIDTH, FRAME_HEIGHT],
+            Self::Compact => [129, 65],
+            Self::High => [513, 257],
+        }
+    }
+
+    pub const fn focal_pixels(self) -> f64 {
+        match self {
+            Self::Baseline => 64.0,
+            Self::Compact => 128.0,
+            Self::High => 512.0,
+        }
+    }
+
+    pub const fn pixel_count(self) -> usize {
+        let [width, height] = self.dimensions();
+        (width * height) as usize
+    }
+
+    pub const fn packet_bytes(self) -> usize {
+        (SENSOR_HEADER_BYTES + self.pixel_count() + 3) & !3
+    }
+
+    /// Ratio of the angular sampling interval between baseline and sensor.
+    pub(crate) const fn angular_scale(self) -> u32 {
+        match self {
+            Self::Baseline => 1,
+            Self::Compact => 2,
+            Self::High => 8,
+        }
+    }
+
+    /// The larger frame uses a 129 by 65 grid for this comparison. The GPU
+    /// reads that grid directly from the resident high-resolution image.
+    pub(crate) const fn motion_stride(self) -> u32 {
+        match self {
+            Self::Baseline | Self::Compact => 1,
+            Self::High => 4,
+        }
+    }
+}
+
+
 /// Restricted image metadata. Index and dimensions are for routing/layout.
 /// Motion is in the previous body frame, in map units and radians.
 pub struct SensorFrame<'a> {
@@ -88,6 +144,7 @@ impl IntentPacket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolError {
     ImageSize,
+    SensorBufferSize,
     Motion,
     IntentSize,
     InvalidIntent(u32),
@@ -98,7 +155,8 @@ pub enum ProtocolError {
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ImageSize => f.write_str("expected one 65 × 33 grayscale frame"),
+            Self::ImageSize => f.write_str("frame dimensions do not match the selected sensor"),
+            Self::SensorBufferSize => f.write_str("sensor buffer length does not match its packet format"),
             Self::Motion => f.write_str("sensor motion contains a nonfinite value"),
             Self::IntentSize => f.write_str("unexpected GPU intention packet size"),
             Self::InvalidIntent(code) => write!(f, "unknown intention code {code}"),
@@ -118,10 +176,33 @@ pub fn encode_sensor(
     frame: SensorFrame<'_>,
     bytes: &mut [u8; SENSOR_BYTES],
 ) -> Result<(), ProtocolError> {
-    if frame.image.width() != FRAME_WIDTH || frame.image.height() != FRAME_HEIGHT {
+    encode_sensor_for(SensorResolution::Baseline, frame, bytes)
+}
+
+pub fn encode_sensor_for(
+    resolution: SensorResolution,
+    frame: SensorFrame<'_>,
+    bytes: &mut [u8],
+) -> Result<(), ProtocolError> {
+    let [width, height] = resolution.dimensions();
+    if frame.image.width() != width || frame.image.height() != height {
         return Err(ProtocolError::ImageSize);
     }
-    let motion = frame.relative_motion.map_or([0.0; 4], |motion| {
+    if bytes.len() != resolution.packet_bytes() {
+        return Err(ProtocolError::SensorBufferSize);
+    }
+    bytes[..SENSOR_HEADER_BYTES].copy_from_slice(&sensor_header(resolution, frame.state_tick, frame.relative_motion)?);
+    let payload_end = SENSOR_HEADER_BYTES + resolution.pixel_count();
+    bytes[SENSOR_HEADER_BYTES..payload_end].copy_from_slice(frame.image.pixels());
+    bytes[payload_end..].fill(0);
+    Ok(())
+}
+
+pub(crate) fn sensor_header(
+    resolution: SensorResolution, tick: u64, relative_motion: Option<&Motion>,
+) -> Result<[u8; SENSOR_HEADER_BYTES], ProtocolError> {
+    let [width, height] = resolution.dimensions();
+    let motion = relative_motion.map_or([0.0; 4], |motion| {
         let translation = motion.achieved_body;
         [translation.x as f32, translation.y as f32, translation.z as f32, motion.yaw_delta as f32]
     });
@@ -129,16 +210,14 @@ pub fn encode_sensor(
         return Err(ProtocolError::Motion);
     }
 
-    bytes[..8].copy_from_slice(&frame.state_tick.to_le_bytes());
-    bytes[8..12].copy_from_slice(&FRAME_WIDTH.to_le_bytes());
-    bytes[12..16].copy_from_slice(&FRAME_HEIGHT.to_le_bytes());
+    let mut bytes = [0; SENSOR_HEADER_BYTES];
+    bytes[..8].copy_from_slice(&tick.to_le_bytes());
+    bytes[8..12].copy_from_slice(&width.to_le_bytes());
+    bytes[12..16].copy_from_slice(&height.to_le_bytes());
     for (field, axis) in bytes[16..SENSOR_HEADER_BYTES].chunks_exact_mut(4).zip(motion) {
         field.copy_from_slice(&axis.to_le_bytes());
     }
-    bytes[SENSOR_HEADER_BYTES..SENSOR_HEADER_BYTES + PIXEL_BYTES]
-        .copy_from_slice(frame.image.pixels());
-    bytes[SENSOR_HEADER_BYTES + PIXEL_BYTES..].fill(0);
-    Ok(())
+    Ok(bytes)
 }
 
 pub fn scripted_intent(tick: u64) -> IntentPacket {
@@ -166,6 +245,26 @@ mod tests {
         assert_eq!(&bytes[16..32], &[0; 16]);
         assert_eq!(&bytes[32..32 + PIXEL_BYTES], frame.pixels());
         assert_eq!(&bytes[32 + PIXEL_BYTES..], &[0; 3]);
+    }
+
+    #[test]
+    fn high_resolution_packet_matches_frame_and_has_aligned_storage() {
+        let mode = SensorResolution::High;
+        let mut frame = GrayFrame::new(mode.dimensions()).unwrap();
+        frame.pixels_mut().fill(23);
+        let input = || SensorFrame { state_tick: 5, image: &frame, relative_motion: None };
+        let mut bytes = vec![0; mode.packet_bytes()];
+        encode_sensor_for(mode, input(), &mut bytes).unwrap();
+        assert_eq!(mode.pixel_count(), 131_841);
+        assert_eq!(bytes.len(), 131_876);
+        assert_eq!(bytes[8..12], 513_u32.to_le_bytes());
+        assert_eq!(bytes[12..16], 257_u32.to_le_bytes());
+        assert_eq!(&bytes[32..32 + mode.pixel_count()], frame.pixels());
+        assert_eq!(&bytes[mode.packet_bytes() - 3..], &[0, 0, 0]);
+        assert_eq!(
+            encode_sensor_for(SensorResolution::Baseline, input(), &mut bytes),
+            Err(ProtocolError::ImageSize),
+        );
     }
 
     #[test]

@@ -1,7 +1,10 @@
 use mantis_cpu_renderer::Vec3 as RenderVec;
 use mantis_lab::{
-    controller::{SensorFrame, FRAME_HEIGHT, FRAME_WIDTH},
+    controller::{SensorFrame, SensorResolution},
     gpu::GpuStub,
+    lif,
+    lif_gpu::LifGpu,
+    raster::{Scene, Shading},
     Arena, DepthLabel, GrayFrame, SensorSettings,
 };
 use mantis_world::{InlinePolicy, MapSpawn, Vec3, WorldConfig};
@@ -12,12 +15,37 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const CORRIDOR: &[u8] = include_bytes!("../../fixtures/training_corridor.bsp");
+const CALIBRATION_ROOM: &[u8] = include_bytes!("../../fixtures/calibration_room.bsp");
+const RASTER_CALIBRATION_ROOM: &[u8] = include_bytes!("../../fixtures/calibration_room_raster.bsp");
 const MAX_MAP_BYTES: u64 = 64 * 1024 * 1024;
-const USAGE: &str =
-    "mantis_pipeline [--map PATH] [--world-only] [--spawn X Y Z YAW_DEG] [--ticks N] [--out DIR]";
+const USAGE: &str = "mantis_pipeline [--controller scripted|lif] [--calibration | --map PATH]
+    [--renderer cpu|gpu] [--palette PATH] [--no-pvs]
+    [--sensor 65x33|129x65|513x257] [--neurons 384|768|1536|8192|128k] [--lif-feedback]
+    [--world-only] [--spawn X Y Z YAW_DEG] [--ticks N] [--out DIR]
+
+Default run: GPU rasterization, 513x257 sensor, 8192 LIF neurons, 48 ticks in the calibration room.
+The scripted controller defaults to CPU rendering at 65x33 in the bundled corridor.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControllerKind {
+    Scripted,
+    Lif,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RendererKind {
+    Cpu,
+    Gpu,
+}
+
+enum Controller {
+    Scripted(GpuStub),
+    Lif(LifGpu),
+}
 
 struct Options {
     map: Option<PathBuf>,
@@ -25,19 +53,71 @@ struct Options {
     spawn: Option<MapSpawn>,
     ticks: u32,
     out: PathBuf,
+    controller: ControllerKind,
+    calibration: bool,
+    feedback: bool,
+    sensor: SensorResolution,
+    population: lif::Population,
+    renderer: RendererKind,
+    palette: Option<PathBuf>,
+    pvs: bool,
 }
 
-fn parse_args() -> Result<Option<Options>, Box<dyn Error>> {
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, Box<dyn Error>> {
     let mut options = Options {
         map: None, inline: InlinePolicy::Reject, spawn: None, ticks: 48, out: "frames".into(),
+        controller: ControllerKind::Lif, calibration: false, feedback: false,
+        sensor: SensorResolution::High, population: lif::Population::Tiles128,
+        renderer: RendererKind::Gpu, palette: None, pvs: true,
     };
-    let mut args = env::args_os().skip(1);
+    let mut sensor_selected = false;
+    let mut renderer_selected = false;
+    let mut population_selected = false;
     let value = |args: &mut dyn Iterator<Item = OsString>| {
         args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing option value"))
     };
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(None),
+            Some("--controller") => {
+                options.controller = match value(&mut args)?.to_str() {
+                    Some("scripted") => ControllerKind::Scripted,
+                    Some("lif") => ControllerKind::Lif,
+                    _ => return Err("--controller must be scripted or lif".into()),
+                };
+            }
+            Some("--sensor") => {
+                options.sensor = match value(&mut args)?.to_str() {
+                    Some("65x33") => SensorResolution::Baseline,
+                    Some("129x65") => SensorResolution::Compact,
+                    Some("513x257") => SensorResolution::High,
+                    _ => return Err("--sensor must be 65x33, 129x65 or 513x257".into()),
+                };
+                sensor_selected = true;
+            }
+            Some("--renderer") => {
+                options.renderer = match value(&mut args)?.to_str() {
+                    Some("cpu") => RendererKind::Cpu,
+                    Some("gpu") => RendererKind::Gpu,
+                    _ => return Err("--renderer must be cpu or gpu".into()),
+                };
+                renderer_selected = true;
+            }
+            Some("--palette") => options.palette = Some(value(&mut args)?.into()),
+            Some("--no-pvs") => options.pvs = false,
+            Some("--neurons") => {
+                options.population = match value(&mut args)?.to_str() {
+                    Some("384") => lif::Population::Baseline,
+                    Some("768") => lif::Population::Tiles16,
+                    Some("1536") => lif::Population::Tiles32,
+                    Some("8192") => lif::Population::Tiles128,
+                    Some("128k" | "129024") => lif::Population::Wide,
+                    _ => return Err("--neurons must be 384, 768, 1536, 8192 or 128k".into()),
+                };
+                population_selected = true;
+            }
+            Some("--calibration") => options.calibration = true,
+            Some("--lif-feedback") => options.feedback = true,
             Some("--map") => options.map = Some(value(&mut args)?.into()),
             Some("--world-only") => options.inline = InlinePolicy::WorldOnly,
             Some("--ticks") => {
@@ -58,6 +138,35 @@ fn parse_args() -> Result<Option<Options>, Box<dyn Error>> {
             _ => return Err(format!("unknown option {:?}\n{USAGE}", arg).into()),
         }
     }
+    if options.calibration && options.map.is_some() {
+        return Err("--calibration and --map select different arenas".into());
+    }
+    if options.controller == ControllerKind::Scripted {
+        if population_selected && options.population != lif::Population::Baseline {
+            return Err("--neurons needs --controller lif".into());
+        }
+        options.population = lif::Population::Baseline;
+        if !renderer_selected {
+            options.renderer = RendererKind::Cpu;
+        }
+        if options.renderer == RendererKind::Gpu {
+            return Err("--renderer gpu needs --controller lif".into());
+        }
+        if !sensor_selected {
+            options.sensor = SensorResolution::Baseline;
+        }
+    } else if options.map.is_none() {
+        options.calibration = true;
+    }
+    if options.feedback && (!options.calibration || options.controller != ControllerKind::Lif) {
+        return Err("--lif-feedback needs the LIF calibration room".into());
+    }
+    if options.renderer == RendererKind::Cpu && (options.palette.is_some() || !options.pvs) {
+        return Err("--palette and --no-pvs apply to --renderer gpu".into());
+    }
+    if !options.population.supports(options.sensor) {
+        return Err("--neurons 128k needs --sensor 513x257".into());
+    }
     Ok(Some(options))
 }
 
@@ -66,6 +175,15 @@ fn read_map(path: &Path) -> io::Result<Vec<u8>> {
     File::open(path)?.take(MAX_MAP_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MAP_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "BSP exceeds the 64 MiB admission limit"));
+    }
+    Ok(bytes)
+}
+
+fn read_palette(path: &PathBuf) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(769).read_to_end(&mut bytes)?;
+    if bytes.len() != 768 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a 768-byte Quake RGB palette"));
     }
     Ok(bytes)
 }
@@ -85,42 +203,148 @@ fn save_frame(path: &Path, frame: &GrayFrame) -> io::Result<()> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let Some(options) = parse_args()? else {
+    let Some(options) = parse_args(env::args_os().skip(1))? else {
         println!("{USAGE}");
         return Ok(());
     };
-    let config = WorldConfig::default();
+    let mut config = WorldConfig::default();
+    if options.calibration {
+        config.walk_speed = 120.0;
+    }
+    let gpu_render = options.renderer == RendererKind::Gpu;
     let arena = match &options.map {
         Some(path) => Arena::prepare_with_policy(read_map(path)?, config, options.inline)?,
+        None if options.calibration && gpu_render => Arena::prepare(RASTER_CALIBRATION_ROOM, config)?,
+        None if options.calibration => Arena::prepare(CALIBRATION_ROOM, config)?,
         None => Arena::prepare_with_policy(CORRIDOR, config, options.inline)?,
     };
     let info = arena.map_info();
     if info.inline_models != 0 {
         eprintln!("World-only mode omits {} inline BSP models.", info.inline_models);
     }
-    let spawn = options.spawn.or(info.player_start)
-        .ok_or("BSP has no usable info_player_start; supply --spawn in EVO Y-up coordinates")?;
+    let spawn = options.spawn.or(info.player_start).or_else(|| {
+        options.calibration.then_some(MapSpawn { position: Vec3::new(0.0, 24.03125, 0.0), yaw: 0.0 })
+    }).ok_or("BSP has no usable info_player_start; supply --spawn in EVO Y-up coordinates")?;
     let mut state = arena.world().spawn(spawn.position, spawn.yaw)?;
-    let settings = SensorSettings { focal_pixels: 64.0, range: 384.0, background: 0 };
-    let mut observer = arena.observer(settings, procedural_luminance)?;
+    let settings = SensorSettings {
+        focal_pixels: options.sensor.focal_pixels(), range: 384.0, background: 0,
+    };
+    let [width, height] = options.sensor.dimensions();
+    println!("Sensor: {width} × {height}, focal length {} pixels", settings.focal_pixels);
+    let raster_scene = if gpu_render {
+        let palette = options.palette.as_ref().map(read_palette).transpose()?;
+        let scene = Scene::from_bsp29(arena.source_bytes(), palette.as_deref())?;
+        println!("BSP raster scene: {} world faces, PVS {}", scene.surface_count(),
+            if options.pvs { "enabled" } else { "disabled" });
+        Some(scene)
+    } else {
+        None
+    };
+    let mut observer = arena.observer(settings, |point| {
+        if options.calibration {
+            let RenderVec(_, height, right) = point;
+            lif::calibration_luminance(right as f32, (46.03125 - height) as f32, 203)
+        } else {
+            procedural_luminance(point)
+        }
+    })?;
     let mut evaluator = arena.evaluator();
-    let mut frame = GrayFrame::new([FRAME_WIDTH, FRAME_HEIGHT])?;
-    observer.capture(&state, &mut frame)?;
+    let mut frame = GrayFrame::new(options.sensor.dimensions())?;
+    if !gpu_render {
+        observer.capture(&state, &mut frame)?;
+    }
 
-    let mut controller = GpuStub::connect()?;
-    let adapter = controller.adapter_info();
+    let mut controller = match options.controller {
+        ControllerKind::Scripted => Controller::Scripted(GpuStub::connect_for(options.sensor)?),
+        ControllerKind::Lif => {
+            let start = Instant::now();
+            let model = lif::calibrate_population(options.sensor, options.population)
+                .ok_or("LIF population is incompatible with the selected sensor")?;
+            println!(
+                "LIF {} neurons, planar calibration in {:.2}s: {} training pairs, {}/{} estimates, MAE {:?} vs constant {:.2}",
+                options.population.neurons(), start.elapsed().as_secs_f64(), model.training_pairs, model.evaluated_pairs,
+                model.held_out_pairs, model.held_out_mae, model.constant_mae,
+            );
+            let mut gpu = LifGpu::connect_population(&model.weights, options.sensor, options.population)?;
+            if let Some(scene) = raster_scene {
+                let shading = if options.calibration { Shading::Calibration } else { Shading::BakedLight };
+                gpu.attach_raster(scene, settings.range as f32, settings.background, shading, options.pvs)?;
+                gpu.capture_raster(observer.camera(&state)?, &mut frame)?;
+            }
+            Controller::Lif(gpu)
+        }
+    };
+    let adapter = match &controller {
+        Controller::Scripted(backend) => backend.adapter_info(),
+        Controller::Lif(backend) => backend.adapter_info(),
+    };
     println!("wgpu adapter: {} ({:?}, {:?})", adapter.name, adapter.backend, adapter.device_type);
 
     fs::create_dir_all(&options.out)?;
     save_frame(&options.out.join("start.pgm"), &frame)?;
     let mut journal = BufWriter::new(File::create(options.out.join("trial.csv"))?);
     writeln!(journal, "from_tick,to_tick,intent,achieved_forward,achieved_up,achieved_right,axial_depth")?;
+    let mut predictions = if matches!(&controller, Controller::Lif(_)) {
+        let mut file = BufWriter::new(File::create(options.out.join("lif_predictions.csv"))?);
+        writeln!(file, "observation_tick,status,predicted_depth,reference_depth,updated")?;
+        Some(file)
+    } else {
+        None
+    };
     let mut previous_motion = None;
+    let mut render_time = Duration::ZERO;
+    let mut physics_time = Duration::ZERO;
+    let mut exchange_time = Duration::ZERO;
+    let mut raster_draws = 0u64;
+    let mut raster_triangles = 0u64;
+    let trial_started = Instant::now();
     for _ in 0..options.ticks {
-        let packet = controller.exchange(SensorFrame {
+        let input = SensorFrame {
             state_tick: state.tick(), image: &frame, relative_motion: previous_motion.as_ref(),
-        })?;
-        let transition = observer.advance(&state, packet.intent.action(), &mut frame)?;
+        };
+        let exchange_started = Instant::now();
+        let packet = match &mut controller {
+            Controller::Scripted(backend) => {
+                let packet = backend.exchange(input)?;
+                exchange_time += exchange_started.elapsed();
+                packet
+            }
+            Controller::Lif(backend) => {
+                let prediction = if gpu_render {
+                    let prediction = backend.exchange_raster(state.tick(), previous_motion.as_ref(), observer.camera(&state)?)?;
+                    let stats = backend.last_draws();
+                    raster_draws += stats.draws as u64;
+                    raster_triangles += u64::from(stats.triangles);
+                    prediction
+                } else {
+                    backend.exchange(input)?
+                };
+                exchange_time += exchange_started.elapsed();
+                let label = evaluator.center_depth(&state, settings.range)?;
+                let reference = match label {
+                    DepthLabel::Surface { axial_map_units } => Some(axial_map_units),
+                    DepthLabel::Miss => None,
+                };
+                let updated = match reference {
+                    Some(depth) if options.feedback => backend.apply_feedback(state.tick(), depth as f32)?,
+                    _ => false,
+                };
+                if let Some(file) = &mut predictions {
+                    let estimate = prediction.depth.map(|depth| depth.to_string()).unwrap_or_default();
+                    let reference = reference.map(|depth| depth.to_string()).unwrap_or_default();
+                    writeln!(file, "{},{:?},{estimate},{reference},{updated}", state.tick(), prediction.status)?;
+                }
+                prediction.packet
+            }
+        };
+        let physics_started = Instant::now();
+        let transition = arena.world().step(&state, packet.intent.action())?;
+        physics_time += physics_started.elapsed();
+        if !gpu_render {
+            let render_started = Instant::now();
+            observer.capture(&transition.next, &mut frame)?;
+            render_time += render_started.elapsed();
+        }
         let label = evaluator.center_depth(&transition.next, settings.range)?;
         let depth = match label {
             DepthLabel::Surface { axial_map_units } => axial_map_units.to_string(),
@@ -134,8 +358,74 @@ fn main() -> Result<(), Box<dyn Error>> {
         previous_motion = Some(transition.motion);
         state = transition.next;
     }
+    let trial_time = trial_started.elapsed();
+    if let Controller::Lif(backend) = &mut controller {
+        if gpu_render {
+            backend.capture_raster(observer.camera(&state)?, &mut frame)?;
+        }
+    }
     save_frame(&options.out.join("final.pgm"), &frame)?;
     journal.flush()?;
+    if let Some(file) = &mut predictions {
+        file.flush()?;
+    }
+    let average_ms = |elapsed: Duration| elapsed.as_secs_f64() * 1000.0 / f64::from(options.ticks);
+    if gpu_render {
+        println!(
+            "Mean per tick: physics {:.3} ms, raster + controller exchange {:.3} ms, full loop {:.3} ms; {:.1} draws, {:.1} triangles",
+            average_ms(physics_time), average_ms(exchange_time), average_ms(trial_time),
+            raster_draws as f64 / f64::from(options.ticks), raster_triangles as f64 / f64::from(options.ticks),
+        );
+    } else {
+        println!(
+            "Mean per tick: physics {:.3} ms, CPU render {:.3} ms, controller exchange {:.3} ms, full loop {:.3} ms",
+            average_ms(physics_time), average_ms(render_time), average_ms(exchange_time), average_ms(trial_time),
+        );
+    }
     println!("Completed {} ticks. Frames and journal are in {}", state.tick(), options.out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Options {
+        parse_args(args.iter().copied().map(OsString::from)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn default_run_matches_the_validated_gpu_calibration() {
+        let default = options(&[]);
+        let explicit = options(&[
+            "--controller", "lif", "--renderer", "gpu", "--calibration",
+            "--sensor", "513x257", "--neurons", "8192",
+        ]);
+        assert!(default.controller == explicit.controller);
+        assert!(default.renderer == explicit.renderer);
+        assert_eq!(default.sensor, explicit.sensor);
+        assert_eq!(default.population, explicit.population);
+        assert_eq!(default.population.neurons(), 8192);
+        assert!(default.calibration && explicit.calibration);
+        assert!(default.map.is_none() && !default.feedback && default.pvs);
+        assert_eq!(default.ticks, 48);
+    }
+
+    #[test]
+    fn scripted_run_keeps_the_cpu_corridor_defaults() {
+        let scripted = options(&["--controller", "scripted"]);
+        assert!(scripted.renderer == RendererKind::Cpu);
+        assert_eq!(scripted.sensor, SensorResolution::Baseline);
+        assert!(!scripted.calibration);
+    }
+
+    #[test]
+    fn explicit_map_and_presets_override_the_default_run() {
+        let map = options(&["--renderer", "cpu", "--map", "trial.bsp", "--sensor", "129x65", "--neurons", "384"]);
+        assert!(map.renderer == RendererKind::Cpu);
+        assert_eq!(map.map.as_deref(), Some(Path::new("trial.bsp")));
+        assert!(!map.calibration);
+        assert_eq!(map.sensor, SensorResolution::Compact);
+        assert_eq!(map.population.neurons(), 384);
+    }
 }

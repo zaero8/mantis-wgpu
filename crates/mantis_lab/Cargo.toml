@@ -8,15 +8,16 @@ rust-version = "1.88"
 [dependencies]
 mantis_world = { path = "../mantis_world" }
 mantis_cpu_renderer = { path = "../mantis_cpu_renderer" }
+mantis_wgpu_renderer = { path = "../mantis_wgpu_renderer", optional = true }
 
 [features]
 default = ["gpu-stub"]
-gpu-stub = ["dep:wgpu", "dep:pollster"]
+gpu-stub = ["dep:wgpu", "dep:pollster", "dep:mantis_wgpu_renderer"]
 
 [dependencies.wgpu]
 version = "=27.0.1"
 default-features = false
-features = ["std", "parking_lot", "vulkan"]
+features = ["std", "parking_lot", "vulkan", "wgsl"]
 optional = true
 
 [dependencies.pollster]
