@@ -8,6 +8,8 @@ members = [
 default-members = ["crates/mantis_lab"]
 resolver = "2"
 
+[workspace.package]
+version = "0.2.1"
+
 [profile.release]
 opt-level = 3
-

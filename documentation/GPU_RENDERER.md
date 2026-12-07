@@ -4,20 +4,28 @@ The Mantis GPU renderer turns a static Quake BSP29 world and an eye pose into a 
 
 ## Run it
 
-Run from the Mantis workspace root with a Rust toolchain and a working Vulkan driver.
+From the workspace root, open the terminal menu.
 
 ```sh
-cargo run --release -p mantis_lab --bin mantis_pipeline -- --out ../mantis-raster-baseline
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 ```
 
-This runs 48 ticks in the bundled calibration room. To compare the same experiment with the CPU ray renderer, pass `--renderer cpu` and use a different output directory. For a compact GPU input with the same angular sample locations as the default LIF population, pass `--sensor 129x65`.
+Select **Run GPU baseline** for the 48-tick calibration room or **Run CPU reference** to compare the same experiment with the CPU ray renderer. The menu creates numbered output directories in the workspace's sibling `mantis-wgpu-results/`. The custom run lets you change the sensor, population, and map.
+
+The same GPU baseline is available as a direct command.
+
+```sh
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu
+```
+
+For a compact GPU input with the same angular sample locations as the default LIF population, pass `--sensor 129x65`. See the [CLI reference](CLI.md) for all flags and defaults.
 
 This command loads a static world from an extracted BSP29 map.
 
 ```sh
-cargo run --release -p mantis_lab --bin mantis_pipeline -- \
+cargo run --release -p mantis_lab --bin mantis-wgpu -- \
   --controller lif --renderer gpu --map /path/to/map.bsp \
-  --palette /path/to/gfx/palette.lmp --out ../mantis-raster-map
+  --palette /path/to/gfx/palette.lmp --out ../mantis-wgpu-results/raster-map
 ```
 
 The palette is optional and, when supplied, must be a 768-byte Quake RGB palette. Without it, embedded mip texture indices use a grayscale ramp. `--world-only` explicitly omits inline brush models from rendering and collision. Use it when the world geometry alone is a valid test scene. If the map lacks a usable player start, use `--spawn X Y Z YAW_DEG` in EVO's Y-up coordinates.

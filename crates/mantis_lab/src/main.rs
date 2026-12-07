@@ -1,5 +1,5 @@
 use mantis_cpu_renderer::Vec3 as RenderVec;
-use mantis_lab::{Arena, DepthLabel, GrayFrame, SensorSettings};
+use mantis_lab::{default_results_dir, Arena, DepthLabel, GrayFrame, SensorSettings};
 use mantis_world::{Action, Axis, Vec3, WorldConfig};
 use std::{env, error::Error, fs, io::{BufWriter, Write}, path::Path};
 
@@ -13,7 +13,7 @@ fn save_frame(directory: &Path, name: &str, frame: &GrayFrame) -> std::io::Resul
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    let output = args.next().unwrap_or_else(|| "frames".into());
+    let output = args.next().unwrap_or_else(|| default_results_dir().into_os_string());
     if args.next().is_some() {
         return Err("usage: mantis_lab [output-directory]".into());
     }

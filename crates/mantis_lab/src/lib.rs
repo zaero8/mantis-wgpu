@@ -7,7 +7,7 @@ use mantis_world::{
     Action, BspError, InlinePolicy, MapInfo, PointQueries, PreparedScene, Snapshot, TraceError,
     Transition, Vec3, World, WorldConfig, WorldError,
 };
-use std::{error::Error, fmt, sync::Arc};
+use std::{error::Error, fmt, path::{Path, PathBuf}, sync::Arc};
 
 pub use mantis_cpu_renderer::GrayFrame;
 
@@ -19,6 +19,16 @@ pub mod lif_gpu;
 pub mod gpu;
 #[cfg(feature = "gpu-stub")]
 pub use mantis_wgpu_renderer as raster;
+
+/// Default results directory beside the workspace used to build the executable.
+pub fn default_results_dir() -> PathBuf {
+    // This crate lives at <workspace>/crates/mantis_lab.
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("mantis_lab has a workspace parent")
+        .join("mantis-wgpu-results")
+}
 
 #[derive(Debug)]
 pub enum LabError {

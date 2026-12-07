@@ -5,7 +5,7 @@ use mantis_lab::{
     lif,
     lif_gpu::LifGpu,
     raster::{Scene, Shading},
-    Arena, DepthLabel, GrayFrame, SensorSettings,
+    default_results_dir, Arena, DepthLabel, GrayFrame, SensorSettings,
 };
 use mantis_world::{InlinePolicy, MapSpawn, Vec3, WorldConfig};
 use std::{
@@ -18,17 +18,43 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "pipeline/menu.rs"]
+mod menu;
+
 const CORRIDOR: &[u8] = include_bytes!("../../fixtures/training_corridor.bsp");
 const CALIBRATION_ROOM: &[u8] = include_bytes!("../../fixtures/calibration_room.bsp");
 const RASTER_CALIBRATION_ROOM: &[u8] = include_bytes!("../../fixtures/calibration_room_raster.bsp");
 const MAX_MAP_BYTES: u64 = 64 * 1024 * 1024;
-const USAGE: &str = "mantis_pipeline [--controller scripted|lif] [--calibration | --map PATH]
-    [--renderer cpu|gpu] [--palette PATH] [--no-pvs]
-    [--sensor 65x33|129x65|513x257] [--neurons 384|768|1536|8192|128k] [--lif-feedback]
-    [--world-only] [--spawn X Y Z YAW_DEG] [--ticks N] [--out DIR]
+const USAGE: &str = "\
+Usage: mantis-wgpu [OPTIONS]
+       mantis-wgpu menu
+       mantis-wgpu --version
+
+Commands:
+    menu                       Open an interactive terminal menu.
+
+Options:
+    -h, --help                 Show this help and exit.
+    -V, --version              Print the project version and exit.
+    --controller lif|scripted  Select the controller (default: lif).
+    --renderer gpu|cpu         Select the raster or point-ray renderer.
+    --calibration              Use the bundled calibration room.
+    --map PATH                 Load an extracted BSP29 map.
+    --world-only               Omit inline brush models from the world.
+    --spawn X Y Z YAW_DEG      Override the map spawn in EVO Y-up coordinates.
+    --sensor 65x33|129x65|513x257
+                               Set the grayscale image resolution.
+    --neurons 384|768|1536|8192|128k
+                               Select a LIF population (128k = 129024).
+    --lif-feedback             Learn from CPU labels in the LIF calibration room.
+    --palette PATH             Use a 768-byte Quake RGB palette (GPU renderer).
+    --no-pvs                   Skip BSP visibility filtering (GPU renderer).
+    --ticks N                  Run N fixed ticks (default: 48).
+    --out DIR                  Override the default sibling mantis-wgpu-results directory.
 
 Default run: GPU rasterization, 513x257 sensor, 8192 LIF neurons, 48 ticks in the calibration room.
-The scripted controller defaults to CPU rendering at 65x33 in the bundled corridor.";
+The scripted controller defaults to CPU rendering at 65x33 in the bundled corridor.
+See documentation/CLI.md for defaults, restrictions, and examples.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControllerKind {
@@ -65,7 +91,7 @@ struct Options {
 
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, Box<dyn Error>> {
     let mut options = Options {
-        map: None, inline: InlinePolicy::Reject, spawn: None, ticks: 48, out: "frames".into(),
+        map: None, inline: InlinePolicy::Reject, spawn: None, ticks: 48, out: default_results_dir(),
         controller: ControllerKind::Lif, calibration: false, feedback: false,
         sensor: SensorResolution::High, population: lif::Population::Tiles128,
         renderer: RendererKind::Gpu, palette: None, pvs: true,
@@ -203,10 +229,39 @@ fn save_frame(path: &Path, frame: &GrayFrame) -> io::Result<()> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let Some(options) = parse_args(env::args_os().skip(1))? else {
-        println!("{USAGE}");
-        return Ok(());
-    };
+    let mut args = env::args_os().skip(1).peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("menu") => {
+            args.next();
+            match args.next() {
+                None => menu::run(),
+                Some(arg) if matches!(arg.to_str(), Some("--help" | "-h")) && args.next().is_none() => {
+                    println!("{USAGE}");
+                    Ok(())
+                }
+                Some(_) => Err("the menu command takes no options; see mantis-wgpu --help".into()),
+            }
+        }
+        Some("--version" | "-V") => {
+            args.next();
+            if args.next().is_some() {
+                return Err("--version takes no additional arguments".into());
+            }
+            println!("mantis-wgpu {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => {
+            if let Some(options) = parse_args(args)? {
+                run(options)?;
+            } else {
+                println!("{USAGE}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let mut config = WorldConfig::default();
     if options.calibration {
         config.walk_speed = 120.0;
@@ -427,5 +482,12 @@ mod tests {
         assert!(!map.calibration);
         assert_eq!(map.sensor, SensorResolution::Compact);
         assert_eq!(map.population.neurons(), 384);
+    }
+
+    #[test]
+    fn results_default_to_a_workspace_sibling_and_accept_an_override() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        assert_eq!(options(&[]).out, workspace.with_file_name("mantis-wgpu-results"));
+        assert_eq!(options(&["--out", "my-results"]).out, PathBuf::from("my-results"));
     }
 }

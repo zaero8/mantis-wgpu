@@ -1,18 +1,26 @@
 # Project Mantis
 
-Project Mantis is a headless simulation based on simplified Rust port of Aogera EVO game engine. A synthetic organism receives grayscale images and its achieved body motion. A leaky integrate-and-fire (LIF) neuron controller running in WGSL emits movement intentions. The CPU advances the 3D world, resolves collision, and records reference measurements for the supervisor.
+Project Mantis is a headless simulation built on a simplified Rust port of the Aogera EVO game engine. A synthetic organism receives grayscale images and its achieved body motion. A leaky integrate-and-fire (LIF) neuron controller running in WGSL emits movement intentions. The CPU advances the 3D world, resolves collision, and records reference measurements for the supervisor.
 
-The default run uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. See GPU_RENDERer.md in documentation folder for more details about BSP29 loader, render passes, sensor interface, and measured performance.
+Version **0.2.1** adds an interactive terminal menu. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. The [GPU renderer guide](documentation/GPU_RENDERER.md) covers BSP29 loading, the sensor pipeline, and measured performance.
 
-## Run the baseline
+## Start from the terminal
 
-Use Cargo, a native linker, and a Vulkan-capable driver. Tested with wgpu 27.0.1 and rustc 1.97.1 with Rust 1.88 as minimum. The first build fetches dependencies.
+Use Cargo, a native linker, and a Vulkan-capable driver. The recorded baseline used Rust 1.97.1 and wgpu 27.0.1. The GPU crates declare Rust 1.88 as their minimum. The first build fetches the locked dependencies.
 
 ```sh
-cargo run --release -p mantis_lab --bin mantis_pipeline -- --out ../mantis-baseline
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 ```
 
-The command runs **48 fixed ticks** in the built-in calibration room. It prints the adapter, calibration results, and the average time per tick. Running without `--out` writes to `frames`. Use separate output directories when comparing runs because a new run overwrites same-named files in its output directory.
+Choose the GPU baseline, CPU reference, scripted corridor, or a custom run. Each menu run gets a fresh numbered directory under the workspace's sibling `mantis-wgpu-results/`, for example `../mantis-wgpu-results/baseline-001/`. The menu reopens when the run finishes. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
+
+## Run the baseline directly
+
+```sh
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu
+```
+
+The command runs **48 fixed ticks** in the built-in calibration room and writes directly to `../mantis-wgpu-results/`. It prints the adapter, calibration results, and the average time per tick. Use `--out` to choose a directory for a direct run. Reusing a directory overwrites same-named files.
 
 | Output | Contents |
 | --- | --- |
@@ -27,10 +35,10 @@ In the recorded RX 580 baseline, the full loop averaged **0.285 ms per tick**. C
 Pass `--renderer cpu` to run the baseline with the CPU point-ray renderer. Both calibration renderers use the same deterministic, world-anchored wall pattern. For a resolution or population comparison, hold the other settings fixed and use a separate output directory for each run.
 
 ```sh
-cargo run --release -p mantis_lab --bin mantis_pipeline -- \
-  --sensor 513x257 --neurons 384 --out ../mantis-raster-384
-cargo run --release -p mantis_lab --bin mantis_pipeline -- \
-  --renderer cpu --out ../mantis-cpu-baseline
+cargo run --release -p mantis_lab --bin mantis-wgpu -- \
+  --sensor 513x257 --neurons 384 --out ../mantis-wgpu-results/raster-384
+cargo run --release -p mantis_lab --bin mantis-wgpu -- \
+  --renderer cpu --out ../mantis-wgpu-results/cpu-baseline
 ```
 
 | Option | Values and defaults |
@@ -46,16 +54,15 @@ The three sensor sizes share the same field of view and center pixel. At 513 × 
 The scripted corridor is available with an explicit controller selection.
 
 ```sh
-cargo run --release -p mantis_lab --bin mantis_pipeline -- \
-  --controller scripted --out corridor_frames
+cargo run --release -p mantis_lab --bin mantis-wgpu -- \
+  --controller scripted --out ../mantis-wgpu-results/scripted-corridor
 ```
 
 The scripted controller defaults to CPU rendering at 65 × 33 and walks forward with periodic strafes and waits. The original four-frame CPU example runs independently.
 
 ```sh
-cargo run --release -p mantis_lab --bin mantis_lab --no-default-features -- frames
+cargo run --release -p mantis_lab --bin mantis_lab --no-default-features -- ../mantis-wgpu-results/cpu-diagnostic
 ```
-
 
 ## How the controller uses vision
 
