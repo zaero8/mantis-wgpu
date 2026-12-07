@@ -1,6 +1,6 @@
-# Project Mantis 0.2.1 CLI reference
+# Project Mantis 0.2.2 CLI reference
 
-The `mantis-wgpu` executable runs a fixed-tick trial. Use the terminal menu for interactive experiments or pass flags for repeatable commands and scripts.
+The `mantis-wgpu` executable runs fixed-tick trials and can train a saved LIF model across multiple episodes. Use the terminal menu for interactive experiments or pass flags for repeatable commands and scripts.
 
 ## Launch
 
@@ -10,6 +10,8 @@ Run these commands from the repository root.
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- --help
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- --version
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- learn --help
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- models
 ```
 
 The first `--` separates Cargo's options from Mantis's arguments. The bundled Cargo configuration places the release executable in `../mantis-wgpu-target/release/`. When running that executable directly, omit the Cargo command and the separator. On Windows the executable has an `.exe` extension.
@@ -22,10 +24,61 @@ The first `--` separates Cargo's options from Mantis's arguments. The bundled Ca
 | `2` | CPU point-ray reference with the same sensor, population, and calibration settings |
 | `3` | Scripted corridor at 65 × 33 with CPU rendering |
 | `4` | Custom run with prompts for the relevant controller, renderer, sensor, population, map, and trial settings |
+| `5` | Learning setup for a new or existing model |
 | `h` | Show command-line help |
 | `q` | Exit |
 
-Press Enter to accept a default inside the custom setup. Type `:back` to discard the current setup and return to the menu. Enter map and palette paths directly, including any spaces, without adding shell quotes. Each menu run creates a numbered directory inside the sibling results folder, such as `../mantis-wgpu-results/baseline-001`. The menu returns after a trial finishes or reports an error. End of input exits cleanly.
+Press Enter to accept a default inside the custom setup. Type `:back` to discard the current setup and return to the menu. Enter map and palette paths directly, including any spaces, without adding shell quotes. Each ordinary menu trial creates a numbered directory inside the sibling results folder, such as `../mantis-wgpu-results/baseline-001`. The menu returns after a trial finishes or reports an error. End of input exits cleanly.
+
+## Learning sessions
+
+Select **5 Learning**. First choose **clone** to start a new named model from a checkpoint, or **continue** to resume an existing model. Choose the model by number or name. Clone also accepts an explicit revision such as `depth-lab@2`. Then choose **full** or **delta**, set the episode count per batch, and set the autosave interval. After a batch, `c` runs another batch, `s` saves and runs another batch, and `q` saves and returns to the menu. An autosave at that same boundary satisfies the manual save.
+
+Learning uses the bundled GPU calibration room at 513 × 257 with 8,192 LIF neurons and supervisor depth feedback. Each 48-tick episode starts at the room spawn and resets the transient LIF state. Weights stay in VRAM across episodes. Resume starts with a new episode. A regular trial with `--lif-feedback` keeps its weight updates for that trial. Use `learn` or **5 Learning** to save them across sessions.
+
+### Checkpoint formats
+
+A full version 1 `.mck` stores 8,192 readout weights and one bias as 32-bit floats. The header records training episode and update counts and the parent revision when available. A delta records weight indices and their new values and uses its parent to reconstruct the full readout. The built-in baseline is fitted to synthetic depth examples and starts with zero online training episodes.
+
+| Format | Behavior | When to choose it |
+| --- | --- | --- |
+| `full` | Saves a self-contained weight snapshot. | A revision you want to copy, archive, or load without its ancestors. |
+| `delta` | Stores the indices and exact values of changed weights. It saves a full snapshot whenever that is smaller or a new delta would exceed eight links. | Local training with sparse changes and shared history. Keep each delta's parent revisions in the same memory directory. |
+
+### Model folder
+
+Mantis looks for `models/` beside the workspace used to build the executable. Each model is a named subfolder with numbered `.mck` checkpoint files. The menu and `mantis-wgpu models` show each model's latest revision in alphabetical order, with the built-in baseline first. An unreadable checkpoint or missing delta parent is shown as unavailable. Older revisions can still be cloned by name and revision.
+
+The first clone from the built-in baseline saves the shared `baseline@1` checkpoint. Later sessions reuse it. Each save publishes a new numbered file in the model's folder. An interruption can lose the episodes since the latest successful save. Checkpoint publishing needs a filesystem with hard-link support.
+
+If `models/` is absent, Mantis uses an existing sibling `mantis-wgpu-memory/` directory. You can rename that directory to `models/` as a unit to keep the parent revisions together. When both directories exist, `models/` is the default. Use `mantis-wgpu models --models-dir ../mantis-wgpu-memory` to list the old directory explicitly.
+
+### Direct learning flags
+
+Run `mantis-wgpu learn --help` for the training flags or `mantis-wgpu models --help` for catalog options.
+
+| Option | Meaning |
+| --- | --- |
+| `--mode clone\|continue` | Required. Create a new model or continue the latest revision of an existing one. |
+| `--model NAME` | Required destination name. Use 1–48 lowercase letters, digits, hyphens, or underscores. The name `baseline` is reserved. |
+| `--from MODEL[@REVISION]` | Source in clone mode. Use `baseline` by default, a model name for its latest revision, or an exact source such as `depth-lab@2`. |
+| `--checkpoint full\|delta` | Checkpoint format. Default `full`. |
+| `--episodes N` | Positive number of episodes in the direct session. Default 10. |
+| `--checkpoint-every N` | Autosave interval in episodes. Default 10. Use `0` to save only at session end in direct mode. |
+| `--models-dir DIR` | Override the default model checkpoint directory. Accepted by `learn` and `models`. `--memory-dir` is an alias. |
+| `-h`, `--help` | Print learning usage. |
+
+List the available models, then start from the shared visual baseline and save every five episodes. Continue the same model and save a self-contained snapshot at the end of the next session.
+
+```sh
+mantis-wgpu models
+
+mantis-wgpu learn --mode clone --from baseline --model depth-lab \
+  --checkpoint delta --episodes 20 --checkpoint-every 5
+
+mantis-wgpu learn --mode continue --model depth-lab \
+  --checkpoint full --episodes 10 --checkpoint-every 0
+```
 
 ## Direct runs and flags
 

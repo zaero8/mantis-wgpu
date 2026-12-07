@@ -1,4 +1,4 @@
-use super::{parse_args, Options, USAGE};
+use super::{checkpoints::BASELINE, learning::{self, BatchEnd, ModelSummary}, parse_args, Options, USAGE};
 use std::{
     error::Error,
     ffi::OsString,
@@ -12,12 +12,13 @@ const CHOICES: &str = "\
 2  Run CPU reference with baseline settings
 3  Run scripted corridor
 4  Configure a custom run
+5  Learning
 h  Show help
 q  Quit";
 
-struct Selection {
-    name: &'static str,
-    options: Options,
+enum Selection {
+    Trial { name: &'static str, options: Options },
+    Learn(learning::Options),
 }
 
 pub(super) fn run() -> Result<(), Box<dyn Error>> {
@@ -25,22 +26,29 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let input = io::stdin();
     let output = io::stdout();
     loop {
-        let selection = select(&mut input.lock(), &mut output.lock())?;
-        let Some(mut selection) = selection else {
+        let selection = select(&mut input.lock(), &mut output.lock(), &learning::default_models_dir())?;
+        let Some(selection) = selection else {
             return Ok(());
         };
-        let result = (|| {
-            selection.options.out = fresh_output(&selection.options.out, selection.name)?;
-            println!("Output directory {}", selection.options.out.display());
-            super::run(selection.options)
-        })();
+        let result = match selection {
+            Selection::Trial { name, mut options } => (|| {
+                options.out = fresh_output(&options.out, name)?;
+                println!("Output directory {}", options.out.display());
+                super::run(options)
+            })(),
+            Selection::Learn(options) => learning::run(options, || {
+                learning_batch_end(&mut input.lock(), &mut output.lock())
+            }),
+        };
         if let Err(error) = result {
             eprintln!("Run failed: {error}");
         }
     }
 }
 
-fn select(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<Option<Selection>> {
+fn select(
+    input: &mut impl BufRead, output: &mut impl Write, models_dir: &Path,
+) -> io::Result<Option<Selection>> {
     loop {
         writeln!(output, "\n{CHOICES}")?;
         let Some(choice) = prompt(input, output, "Select", "1")? else {
@@ -56,20 +64,127 @@ fn select(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<Optio
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(error) => return Err(error),
             },
+            "5" => {
+                let args = match learning_args(input, output, models_dir) {
+                    Ok(args) => args,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                match learning::parse(args.into_iter()) {
+                    Ok(Some(options)) => return Ok(Some(Selection::Learn(options))),
+                    Ok(None) => writeln!(output, "{}", learning::USAGE)?,
+                    Err(error) => writeln!(output, "Invalid learning settings: {error}")?,
+                }
+                continue;
+            }
             "h" | "help" => {
                 writeln!(output, "{USAGE}")?;
                 continue;
             }
             "q" | "quit" => return Ok(None),
             _ => {
-                writeln!(output, "Choose 1, 2, 3, 4, h, or q.")?;
+                writeln!(output, "Choose 1, 2, 3, 4, 5, h, or q.")?;
                 continue;
             }
         };
         match parse_args(args.into_iter()) {
-            Ok(Some(options)) => return Ok(Some(Selection { name, options })),
+            Ok(Some(options)) => return Ok(Some(Selection::Trial { name, options })),
             Ok(None) => writeln!(output, "{USAGE}")?,
             Err(error) => writeln!(output, "Invalid run settings: {error}")?,
+        }
+    }
+}
+
+fn learning_args(
+    input: &mut impl BufRead, output: &mut impl Write, models_dir: &Path,
+) -> io::Result<Vec<OsString>> {
+    writeln!(output, "1. Choose the starting model. Type :back to return to the menu.")?;
+    let mode = choose(input, output, "Start from", &["clone", "continue"])?;
+    let mut args = os_args(&["--mode", &mode, "--models-dir"]);
+    args.push(models_dir.as_os_str().to_owned());
+    let models = learning::model_catalog(models_dir)?;
+    writeln!(output, "Models in {}", models_dir.display())?;
+    let model = if mode == "clone" {
+        let source = choose_starting_model(input, output, &models, true)?;
+        args.extend(os_args(&["--from", &source]));
+        loop {
+            let model = input_line(input, output, "New model name", "")?;
+            if model == BASELINE || models.iter().any(|saved| saved.id.name == model) {
+                writeln!(output, "That model name is already in use.")?;
+            } else if super::checkpoints::validate_name(&model).is_ok() {
+                break model;
+            } else {
+                writeln!(output, "Use 1–48 lowercase letters, digits, hyphens or underscores.")?;
+            }
+        }
+    } else {
+        choose_starting_model(input, output, &models, false)?
+    };
+
+    writeln!(output, "2. Choose how to save checkpoints.")?;
+    let format = choose(input, output, "Checkpoint format", &["full", "delta"])?;
+    loop {
+        let episodes = input_line(input, output, "Episodes before the next prompt", "10")?;
+        let autosave = input_line(input, output, "Autosave every N episodes (0 disables)", "10")?;
+        if episodes.parse::<u64>().is_ok_and(|count| count > 0) && autosave.parse::<u64>().is_ok() {
+            args.extend(os_args(&[
+                "--model", &model, "--checkpoint", &format,
+                "--episodes", &episodes, "--checkpoint-every", &autosave,
+            ]));
+            return Ok(args);
+        }
+        writeln!(output, "Enter a positive episode count and a nonnegative autosave interval.")?;
+    }
+}
+
+fn choose_starting_model(
+    input: &mut impl BufRead, output: &mut impl Write, models: &[ModelSummary], cloning: bool,
+) -> io::Result<String> {
+    let mut available = Vec::new();
+    for model in models.iter().filter(|model| cloning || model.id.name != BASELINE) {
+        if model.progress.is_ok() {
+            available.push(model);
+            writeln!(output, "  {}  {model}", available.len())?;
+        } else {
+            writeln!(output, "     {model}")?;
+        }
+    }
+    if available.is_empty() && !cloning {
+        writeln!(output, "No saved models are available to continue. Use clone to start a model.")?;
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let (label, default) = if cloning {
+        ("Clone source (number, name, or name@revision)", if available.is_empty() { "" } else { "1" })
+    } else {
+        ("Model to continue (number or name)", "")
+    };
+    loop {
+        let value = input_line(input, output, label, default)?;
+        let by_number = value.parse::<usize>().ok().and_then(|number| number.checked_sub(1))
+            .and_then(|index| available.get(index).copied());
+        let selected = by_number.or_else(|| available.iter().copied().find(|model| model.id.name == value));
+        if let Some(model) = selected {
+            return Ok(if cloning { model.id.to_string() } else { model.id.name.clone() });
+        }
+        if cloning && value.contains('@') {
+            return Ok(value);
+        }
+        writeln!(output, "Choose an available model, or type :back.")?;
+    }
+}
+
+fn learning_batch_end(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<BatchEnd> {
+    loop {
+        writeln!(output, "c  Train another batch
+s  Save and train another batch
+q  Save and return to the menu")?;
+        let action = prompt(input, output, "Select", "q")?;
+        match action.as_deref() {
+            Some("c") => return Ok(BatchEnd::KeepTraining),
+            Some("s") => return Ok(BatchEnd::SaveAndContinue),
+            Some("q" | ":back") | None => return Ok(BatchEnd::SaveAndStop),
+            _ => writeln!(output, "Choose c, s, or q.")?,
         }
     }
 }
@@ -203,27 +318,30 @@ mod tests {
     use super::*;
     use crate::{ControllerKind, RendererKind, SensorResolution};
 
-    fn choose_run(commands: &[u8]) -> Option<Selection> {
-        select(&mut &commands[..], &mut Vec::new()).unwrap()
+    fn choose_run(commands: &[u8]) -> Option<Options> {
+        match select(&mut &commands[..], &mut Vec::new(), &empty_models_dir()).unwrap()? {
+            Selection::Trial { options, .. } => Some(options),
+            Selection::Learn(_) => panic!("expected trial selection"),
+        }
     }
 
     #[test]
     fn quick_presets_match_pipeline_defaults() {
-        let baseline = choose_run(b"\n").unwrap().options;
+        let baseline = choose_run(b"\n").unwrap();
         assert_eq!(baseline.sensor, SensorResolution::High);
         assert_eq!(baseline.population.neurons(), 8192);
         assert!(baseline.calibration);
-        let cpu = choose_run(b"2\n").unwrap().options;
+        let cpu = choose_run(b"2\n").unwrap();
         assert!(cpu.renderer == RendererKind::Cpu);
         assert_eq!(cpu.population.neurons(), 8192);
-        let scripted = choose_run(b"3\n").unwrap().options;
+        let scripted = choose_run(b"3\n").unwrap();
         assert!(scripted.controller == ControllerKind::Scripted);
         assert_eq!(scripted.sensor, SensorResolution::Baseline);
     }
 
     #[test]
     fn custom_map_paths_keep_spaces_and_use_the_shared_options_parser() {
-        let custom = choose_run(b"4\nlif\ngpu\n513x257\n128k\na map.bsp\ny\na palette.lmp\n1 2 3 90\ny\n96\n").unwrap().options;
+        let custom = choose_run(b"4\nlif\ngpu\n513x257\n128k\na map.bsp\ny\na palette.lmp\n1 2 3 90\ny\n96\n").unwrap();
         assert_eq!(custom.map.as_deref(), Some(Path::new("a map.bsp")));
         assert_eq!(custom.palette.as_deref(), Some(Path::new("a palette.lmp")));
         assert!(custom.spawn.is_some());
@@ -236,5 +354,51 @@ mod tests {
     fn custom_questions_allow_back_and_eof() {
         assert!(choose_run(b"4\n:back\nq\n").is_none());
         assert!(choose_run(b"4\n").is_none());
+    }
+
+    #[test]
+    fn invalid_learning_settings_return_to_the_menu() {
+        let commands = b"5\nclone\nbad/source@1\nbranch\nfull\n2\n0\n1\n";
+        let mut output = Vec::new();
+        let selection = select(&mut &commands[..], &mut output, &empty_models_dir()).unwrap();
+        assert!(matches!(selection, Some(Selection::Trial { name: "baseline", .. })));
+        assert!(String::from_utf8(output).unwrap().contains("Invalid learning settings"));
+    }
+
+    fn empty_models_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("mantis-model-selector-empty-{}", std::process::id()))
+    }
+
+    #[test]
+    fn learning_menu_offers_both_checkpoint_formats_and_a_manual_save() {
+        for commands in [
+            &b"5\nclone\n\nbranch\ndelta\n2\n0\n"[..],
+            &b"5\nclone\n1\nbranch\nfull\n2\n1\n"[..],
+        ] {
+            assert!(matches!(
+                select(&mut &commands[..], &mut Vec::new(), &empty_models_dir()).unwrap(),
+                Some(Selection::Learn(_))
+            ));
+        }
+        assert!(choose_run(b"5\n:back\nq\n").is_none());
+        let action = learning_batch_end(&mut &b"s\n"[..], &mut Vec::new()).unwrap();
+        assert!(matches!(action, BatchEnd::SaveAndContinue));
+    }
+
+    #[test]
+    fn numbered_selection_pins_clone_sources_and_excludes_baseline_from_continue() {
+        use crate::checkpoints::{Id, Progress};
+        let summary = |name: &str, revision| ModelSummary {
+            id: Id { name: name.to_owned(), revision },
+            progress: Ok(Progress::default()),
+        };
+        let models = [summary(BASELINE, 1), summary("alpha", 2), summary("zeta", 1)];
+        let mut output = Vec::new();
+        let source = choose_starting_model(&mut &b"2\n"[..], &mut output, &models, true).unwrap();
+        assert_eq!(source, "alpha@2");
+        output.clear();
+        let destination = choose_starting_model(&mut &b"2\n"[..], &mut output, &models, false).unwrap();
+        assert_eq!(destination, "zeta");
+        assert!(!String::from_utf8(output).unwrap().contains("baseline"));
     }
 }

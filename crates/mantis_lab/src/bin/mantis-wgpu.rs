@@ -18,6 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "pipeline/checkpoints.rs"]
+mod checkpoints;
+#[path = "pipeline/learning.rs"]
+mod learning;
 #[path = "pipeline/menu.rs"]
 mod menu;
 
@@ -28,10 +32,14 @@ const MAX_MAP_BYTES: u64 = 64 * 1024 * 1024;
 const USAGE: &str = "\
 Usage: mantis-wgpu [OPTIONS]
        mantis-wgpu menu
+       mantis-wgpu learn --help
+       mantis-wgpu models [--models-dir DIR]
        mantis-wgpu --version
 
 Commands:
     menu                       Open an interactive terminal menu.
+    learn                      Train a saved LIF model. See learn --help.
+    models                     List saved models and their latest revisions.
 
 Options:
     -h, --help                 Show this help and exit.
@@ -241,6 +249,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 Some(_) => Err("the menu command takes no options; see mantis-wgpu --help".into()),
             }
+        }
+        Some("models") => {
+            args.next();
+            learning::list_models(args)
+        }
+        Some("learn") => {
+            args.next();
+            if let Some(options) = learning::parse(args)? {
+                learning::run(options, || Ok(learning::BatchEnd::SaveAndStop))?;
+            } else {
+                println!("{}", learning::USAGE);
+            }
+            Ok(())
         }
         Some("--version" | "-V") => {
             args.next();

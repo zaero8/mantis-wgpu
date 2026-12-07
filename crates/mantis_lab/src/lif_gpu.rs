@@ -98,6 +98,7 @@ pub struct LifGpu {
     last_draws: DrawStats,
     control: wgpu::Buffer,
     cells: wgpu::Buffer,
+    weights: wgpu::Buffer,
     output: wgpu::Buffer,
     feedback: wgpu::Buffer,
     readback: wgpu::Buffer,
@@ -175,7 +176,7 @@ impl LifGpu {
         let control = make("LIF history, sampling and channel centers", (3 + channels) * 4, writable);
         let features = make("LIF motion channels", (features_count + channels + 1) * 4, storage);
         let cells = make("LIF membrane and traces", bank_bytes, checkpointable);
-        let weights = make("LIF trained readout", (neurons + 1) * 4, writable);
+        let weights = make("LIF trained readout", (neurons + 1) * 4, checkpointable);
         let tile_buffer = make("LIF motion tiles", tiles.len() * 16, writable);
         let partials = make("LIF readout partial sums", workgroups as usize * 16, storage);
         let output = make("LIF intention, depth and phase", RESULT_BYTES, checkpointable);
@@ -210,7 +211,7 @@ impl LifGpu {
         queue.write_buffer(&control, 0, &control_bytes);
         let mut controller = Self {
             _instance: instance, info, device, queue, slots, views, observation,
-            raster: None, last_draws: DrawStats::default(), control, cells, output, feedback, readback,
+            raster: None, last_draws: DrawStats::default(), control, cells, weights, output, feedback, readback,
             sense, integrate, decide, learn,
             resolution, population, sense_workgroups, workgroups, slot: 0, last_tick: None,
             pending_feedback: None, owner: Arc::new(()), weights_version: 0, faulted: false,
@@ -278,6 +279,26 @@ impl LifGpu {
             for (line, row) in frame.pixels_mut().chunks_exact_mut(width as usize).zip(bytes.chunks_exact(stride as usize)) {
                 line.copy_from_slice(&row[..width as usize]);
             }
+        })
+    }
+
+    /// Read the durable model parameters after all queued feedback has completed.
+    pub fn read_weights(&self) -> Result<Vec<f32>, GpuError> {
+        self.check_ready()?;
+        let size = self.weights.size();
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("LIF weights readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(&self.weights, 0, &readback, 0, size);
+        let submission = self.queue.submit([encoder.finish()]);
+        with_device_readback(&self.device, &readback, submission, |bytes| {
+            bytes.chunks_exact(4).map(|weight| {
+                f32::from_le_bytes(weight.try_into().expect("four-byte weight"))
+            }).collect()
         })
     }
 

@@ -2,7 +2,7 @@
 
 Project Mantis is a headless simulation built on a simplified Rust port of the Aogera EVO game engine. A synthetic organism receives grayscale images and its achieved body motion. A leaky integrate-and-fire (LIF) neuron controller running in WGSL emits movement intentions. The CPU advances the 3D world, resolves collision, and records reference measurements for the supervisor.
 
-Version **0.2.1** adds an interactive terminal menu. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. The [GPU renderer guide](documentation/GPU_RENDERER.md) covers BSP29 loading, the sensor pipeline, and measured performance.
+Version **0.2.2** adds persistent LIF learning sessions, model selection, and full or delta checkpoints. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. The [GPU renderer guide](documentation/GPU_RENDERER.md) covers BSP29 loading, the sensor pipeline, and measured performance.
 
 ## Start from the terminal
 
@@ -12,7 +12,22 @@ Use Cargo, a native linker, and a Vulkan-capable driver. The recorded baseline u
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 ```
 
-Choose the GPU baseline, CPU reference, scripted corridor, or a custom run. Each menu run gets a fresh numbered directory under the workspace's sibling `mantis-wgpu-results/`, for example `../mantis-wgpu-results/baseline-001/`. The menu reopens when the run finishes. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
+Choose the GPU baseline, CPU reference, scripted corridor, a custom run, or Learning. Each ordinary menu trial gets a fresh numbered directory under the workspace's sibling `mantis-wgpu-results/`, for example `../mantis-wgpu-results/baseline-001/`. The menu reopens when the run finishes. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
+
+## Train a saved model
+
+Choose **5 Learning** to clone the built-in baseline or an existing checkpoint, or continue training an existing model. The menu lists models by number and revision. From the shell, run `mantis-wgpu models` to list them.
+
+The built-in model starts with a readout fitted to synthetic planar depth examples and zero online training episodes. Training currently uses supervised depth feedback in the bundled calibration room. Tactile learning is future work.
+
+The learning loop keeps weights in VRAM between saves. Select `full` for a self-contained Mantis checkpoint or `delta` to save changed weights when the result is smaller. Checkpoints are saved under the sibling `models/` directory by default.
+
+```sh
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- \
+  learn --mode clone --model depth-lab --checkpoint delta --episodes 20
+```
+
+The [CLI reference](documentation/CLI.md#learning-sessions) covers autosaving, manual saves from the menu, and resuming a model.
 
 ## Run the baseline directly
 
@@ -66,7 +81,7 @@ cargo run --release -p mantis_lab --bin mantis_lab --no-default-features -- ../m
 
 ## How the controller uses vision
 
-At startup, Rust fits the linear depth readout on deterministic planar image pairs and reports held-out depth error and coverage. The calibration room uses four-map-unit lateral probes. During a run, WGSL derives motion features, integrates the LIF neurons, and chooses an intention. The policy advances when the estimated depth exceeds 32 map units and holds when the estimate reaches that threshold or two probes fail.
+A standalone baseline trial fits the linear depth readout on deterministic planar image pairs and reports held-out depth error and coverage. Learning sessions start from a saved readout. The calibration room uses four-map-unit lateral probes. During a run, WGSL derives motion features, integrates the LIF neurons, and chooses an intention. The policy advances when the estimated depth exceeds 32 map units and holds when the estimate reaches that threshold or two probes fail.
 
 The stop threshold applies to the controller's estimate. The actual distance can differ, as it did in the baseline trial. At 513 × 257, the motion detectors use offsets of 8, 16, 32, and 64 pixels. A four-unit probe at 24 map units shifts a frontal wall by about 85 pixels, past the largest detector offset.
 
@@ -79,7 +94,7 @@ Online feedback is off by default. When enabled in the calibration room, the CPU
 | `mantis_world` | BSP29 collision and point queries, spawn admission, typed actions, and fixed-tick transitions |
 | `mantis_cpu_renderer` | Reference point-ray rendering and grayscale frames |
 | `mantis_wgpu_renderer` | Static BSP29 scene preparation and headless indexed rasterization |
-| `mantis_lab` | Arena, sensor, controller, evaluator, and trial output integration |
+| `mantis_lab` | Arena, sensor, controller, evaluator, trial output, and model checkpoints |
 
 ```sh
 cargo test --release --workspace

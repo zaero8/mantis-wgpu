@@ -1,4 +1,4 @@
-# Project Mantis GPU renderer
+# Project Mantis 0.2.2 GPU renderer
 
 The Mantis GPU renderer turns a static Quake BSP29 world and an eye pose into a grayscale sensor frame. It runs headless on the same wgpu device and queue as the WGSL LIF controller. The default experiment renders **513 × 257** pixels at a focal length of **512 pixels** and uses **8,192 LIF neurons**. That controller samples a **129 × 65** grid from the resulting image.
 
@@ -65,7 +65,13 @@ The raster pass, feature extraction, LIF integration, and intention readout are 
 
 The host reads a **32-byte result** each tick. It contains the tick-bound intention, inverse-depth readout, and status. The host converts a valid readout to an estimated distance. The CLI copies full image data for its start and final PGM screenshots, outside the timed tick loop. The host validates the returned tick before advancing physics. A readback error ends the run before applying that tick's intention.
 
-The LIF API can save device-local checkpoints for sibling trials. A checkpoint stores the latest image, neuron state, and motor phase. Restore it alongside the corresponding CPU world snapshot. A weight update or replacement raster scene invalidates earlier checkpoints.
+The LIF API can save device-local checkpoints for sibling trials. A device-local checkpoint stores the latest image, neuron state, and motor phase. Restore it alongside the corresponding CPU world snapshot. A weight update or replacement raster scene invalidates earlier device-local checkpoints.
+
+## Learning and model saves
+
+Learning in the bundled calibration room uses the same raster and WGSL passes as a regular GPU trial. The CPU supervisor scores depth and sends a normalized residual for a valid probe. The update runs on the shared wgpu queue, and the readout weights stay in VRAM across episodes.
+
+At a model save, Mantis copies the readout weights to the host and writes a full or delta `.mck` checkpoint. A resumed session uploads the saved readout and starts a new episode with fresh image history, neuron state, and motor phase. The [CLI reference](CLI.md#learning-sessions) covers model selection, storage, and save intervals.
 
 ## Measured on the RX 580
 
