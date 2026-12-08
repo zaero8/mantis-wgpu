@@ -47,6 +47,7 @@ pub(crate) struct Surface {
     pub(crate) page: usize,
     pub(crate) center: [f32; 3],
     pub(crate) radius: f32,
+    pub(crate) translating: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -232,7 +233,7 @@ impl Scene {
             let extent: [f32; 3] = std::array::from_fn(|k| hi[k] - center[k]);
             let surface = Surface {
                 face: face_id, indices: 0..0, material, page: light.map_or(0, |p| p.0),
-                center, radius: dot(extent, extent).sqrt(),
+                center, radius: dot(extent, extent).sqrt(), translating: false,
             };
             pending.push((surface, base, edge_count as u32));
         }
@@ -282,6 +283,19 @@ impl Scene {
 
     pub fn surface_count(&self) -> usize {
         self.surfaces.len()
+    }
+
+    /// Select world-model faces that share a scripted X translation.
+    pub fn mark_translating_faces(&mut self, faces: Range<usize>) -> Result<(), SceneError> {
+        if faces.is_empty()
+            || self.surfaces.iter().filter(|surface| faces.contains(&surface.face)).count() != faces.len()
+        {
+            return Err(SceneError::Reference("translating brush faces"));
+        }
+        for surface in &mut self.surfaces {
+            surface.translating = faces.contains(&surface.face);
+        }
+        Ok(())
     }
 
     pub(crate) fn leaf_at(&self, position: [f32; 3]) -> Option<usize> {

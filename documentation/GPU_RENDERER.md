@@ -1,4 +1,4 @@
-# Project Mantis 0.2.2 GPU renderer
+# Project Mantis 0.2.3 GPU renderer
 
 The Mantis GPU renderer turns a static Quake BSP29 world and an eye pose into a grayscale sensor frame. It runs headless on the same wgpu device and queue as the WGSL LIF controller. The default experiment renders **513 × 257** pixels at a focal length of **512 pixels** and uses **8,192 LIF neurons**. That controller samples a **129 × 65** grid from the resulting image.
 
@@ -69,7 +69,9 @@ The LIF API can save device-local checkpoints for sibling trials. A device-local
 
 ## Learning and model saves
 
-Learning in the bundled calibration room uses the same raster and WGSL passes as a regular GPU trial. The CPU supervisor scores depth and sends a normalized residual for a valid probe. The update runs on the shared wgpu queue, and the readout weights stay in VRAM across episodes.
+Learning in the calibration room and the two hall modes uses the same raster and WGSL passes as a regular GPU trial. The CPU supervisor scores depth and sends a normalized residual for a valid probe. The update runs on the shared wgpu queue, and the readout weights stay in VRAM across episodes.
+
+The moving hall designates one panel's world-model faces for scripted translation. It loads the raster scene once and applies the committed offset in frustum culling and vertex projection. The faces retain their baked texture coordinates and remain candidates even when the static PVS changes. The CPU prepares the exact point and body hulls for the same five poses at session startup. Each episode selects one pose for collision, labeling, and both camera observations.
 
 At a model save, Mantis copies the readout weights to the host and writes a full or delta `.mck` checkpoint. A resumed session uploads the saved readout and starts a new episode with fresh image history, neuron state, and motor phase. The [CLI reference](CLI.md#learning-sessions) covers model selection, storage, and save intervals.
 
@@ -94,7 +96,7 @@ When investigating performance, first compare the **full loop**, **raster + cont
 | Maps | Extracted BSP29, static world model, authored spawn or explicit pose |
 | Textures and light | Embedded mip textures, optional external RGB palette, first baked lightmap style |
 | Sky and liquids | Opaque material rendering |
-| Brush models | Explicit world-only projection is available. Moving doors and lifts require a simulation transform shared by rendering and collision. |
+| Brush models | The moving hall translates one scripted panel at probe boundaries. For imported BSP29 maps, `--world-only` omits inline brush models. |
 | Asset and format extensions | PAK loading, model formats such as MDL, BSP2, and dynamic light styles remain future work. |
 | GPU scaling | Direct indexed draws are the baseline. GPU culling and indirect submission are candidates when profiles show a world-geometry or submission bottleneck. |
 

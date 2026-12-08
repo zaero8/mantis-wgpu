@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// Version 1 identifies the 513x257, 8192-neuron planar depth feedback recipe.
+// Version 1 identifies the 513x257, 8192-neuron depth readout layout.
 const MAGIC: &[u8; 8] = b"MANTIS\0\x01";
 pub(super) const BASELINE: &str = "baseline";
 const MAX_NAME: usize = 48;

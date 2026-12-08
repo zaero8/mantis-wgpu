@@ -21,10 +21,12 @@ struct ScreenVertex {
 
 @vertex
 fn project(
-    @location(0) world: vec3<f32>,
+    @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) light_uv: vec2<f32>,
+    @builtin(instance_index) instance: u32,
 ) -> ScreenVertex {
+    let world = position + vec3<f32>(camera.settings.y * f32(instance), 0.0, 0.0);
     let point = world - camera.eye_range.xyz;
     let z = dot(point, camera.forward_near.xyz);
     let far = camera.eye_range.w;

@@ -122,14 +122,15 @@ fn learning_args(
         choose_starting_model(input, output, &models, false)?
     };
 
-    writeln!(output, "2. Choose how to save checkpoints.")?;
+    writeln!(output, "2. Configure training and checkpoints.")?;
+    let arena = choose(input, output, "Arena", &["calibration", "hall", "hall-moving"])?;
     let format = choose(input, output, "Checkpoint format", &["full", "delta"])?;
     loop {
         let episodes = input_line(input, output, "Episodes before the next prompt", "10")?;
         let autosave = input_line(input, output, "Autosave every N episodes (0 disables)", "10")?;
         if episodes.parse::<u64>().is_ok_and(|count| count > 0) && autosave.parse::<u64>().is_ok() {
             args.extend(os_args(&[
-                "--model", &model, "--checkpoint", &format,
+                "--model", &model, "--arena", &arena, "--checkpoint", &format,
                 "--episodes", &episodes, "--checkpoint-every", &autosave,
             ]));
             return Ok(args);
@@ -358,7 +359,7 @@ mod tests {
 
     #[test]
     fn invalid_learning_settings_return_to_the_menu() {
-        let commands = b"5\nclone\nbad/source@1\nbranch\nfull\n2\n0\n1\n";
+        let commands = b"5\nclone\nbad/source@1\nbranch\ncalibration\nfull\n2\n0\n1\n";
         let mut output = Vec::new();
         let selection = select(&mut &commands[..], &mut output, &empty_models_dir()).unwrap();
         assert!(matches!(selection, Some(Selection::Trial { name: "baseline", .. })));
@@ -372,8 +373,8 @@ mod tests {
     #[test]
     fn learning_menu_offers_both_checkpoint_formats_and_a_manual_save() {
         for commands in [
-            &b"5\nclone\n\nbranch\ndelta\n2\n0\n"[..],
-            &b"5\nclone\n1\nbranch\nfull\n2\n1\n"[..],
+            &b"5\nclone\n\nbranch\nhall-moving\ndelta\n2\n0\n"[..],
+            &b"5\nclone\n1\nbranch\ncalibration\nfull\n2\n1\n"[..],
         ] {
             assert!(matches!(
                 select(&mut &commands[..], &mut Vec::new(), &empty_models_dir()).unwrap(),

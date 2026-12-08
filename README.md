@@ -2,7 +2,7 @@
 
 Project Mantis is a headless simulation built on a simplified Rust port of the Aogera EVO game engine. A synthetic organism receives grayscale images and its achieved body motion. A leaky integrate-and-fire (LIF) neuron controller running in WGSL emits movement intentions. The CPU advances the 3D world, resolves collision, and records reference measurements for the supervisor.
 
-Version **0.2.2** adds persistent LIF learning sessions, model selection, and full or delta checkpoints. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. The [GPU renderer guide](documentation/GPU_RENDERER.md) covers BSP29 loading, the sensor pipeline, and measured performance.
+Version **0.2.3** adds static and moving-brush training halls, evaluation of saved checkpoints, and an adjustable learning rate. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. [Changelog](CHANGELOG.md) · [GPU renderer guide](documentation/GPU_RENDERER.md)
 
 ## Start from the terminal
 
@@ -14,20 +14,21 @@ cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 
 Choose the GPU baseline, CPU reference, scripted corridor, a custom run, or Learning. Each ordinary menu trial gets a fresh numbered directory under the workspace's sibling `mantis-wgpu-results/`, for example `../mantis-wgpu-results/baseline-001/`. The menu reopens when the run finishes. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
 
-## Train a saved model
+## Train and evaluate Visor
 
-Choose **5 Learning** to clone the built-in baseline or an existing checkpoint, or continue training an existing model. The menu lists models by number and revision. From the shell, run `mantis-wgpu models` to list them.
+Use **5 Learning** or `learn` to train a model. The `models` command lists saved models. Use a name such as `visor` for the model and an ID such as `visor@1` to select a specific saved checkpoint. The built-in readout starts fitted to synthetic planar depth examples. Checkpoints live under the sibling `models/` directory and can be saved as full snapshots or deltas.
 
-The built-in model starts with a readout fitted to synthetic planar depth examples and zero online training episodes. Training currently uses supervised depth feedback in the bundled calibration room. Tactile learning is future work.
-
-The learning loop keeps weights in VRAM between saves. Select `full` for a self-contained Mantis checkpoint or `delta` to save changed weights when the result is smaller. Checkpoints are saved under the sibling `models/` directory by default.
+Start a new `visor` model in the static hall, then evaluate its first saved revision.
 
 ```sh
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- \
-  learn --mode clone --model depth-lab --checkpoint delta --episodes 20
+  learn --mode clone --from baseline --model visor --arena hall \
+  --episodes 216 --checkpoint-every 216
+cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- \
+  eval --model visor@1 --arena hall
 ```
 
-The [CLI reference](documentation/CLI.md#learning-sessions) covers autosaving, manual saves from the menu, and resuming a model.
+The moving-brush hall shifts a textured panel between probes. Both images in each probe use the same brush pose. Use `--arena hall-moving` to train and evaluate on that setup. Both halls default to a learning rate of `0.016`. Set `--learning-rate` to test a different rate. [CLI reference](documentation/CLI.md#train-and-evaluate-in-the-vision-hall)
 
 ## Run the baseline directly
 

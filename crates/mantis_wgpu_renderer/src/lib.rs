@@ -35,7 +35,7 @@ pub struct RasterRenderer {
     last_leaf: Option<Option<usize>>,
     visible: Vec<bool>,
     visible_surfaces: Vec<usize>,
-    draws: Vec<((usize, usize), Range<u32>)>,
+    draws: Vec<((usize, usize), Range<u32>, bool)>,
     pipeline: wgpu::RenderPipeline,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -194,6 +194,18 @@ impl RasterRenderer {
         camera: Camera,
         target: &wgpu::TextureView,
     ) -> io::Result<DrawStats> {
+        self.record_with_brush_x(queue, encoder, camera, target, 0.0)
+    }
+
+    /// Draw a committed brush pose using the same offset for culling and projection.
+    pub fn record_with_brush_x(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: Camera,
+        target: &wgpu::TextureView,
+        brush_x: f32,
+    ) -> io::Result<DrawStats> {
         let eye = components(camera.eye());
         let forward = components(camera.forward());
         let right = components(camera.right());
@@ -201,6 +213,9 @@ impl RasterRenderer {
         let focal = camera.focal_pixels() as f32;
         if !eye.iter().all(|axis| axis.is_finite()) || !focal.is_finite() || focal <= 0.0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid raster camera pose"));
+        }
+        if !brush_x.is_finite() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid raster brush pose"));
         }
         let [width, height] = self.dimensions;
         let x_scale = 2.0 * focal / width as f32;
@@ -210,7 +225,7 @@ impl RasterRenderer {
         let values = [
             eye[0], eye[1], eye[2], self.range, forward[0], forward[1], forward[2], NEAR,
             right[0], right[1], right[2], x_scale, up[0], up[1], up[2], y_scale,
-            f32::from(u8::from(matches!(self.shading, Shading::Calibration))), 0.0, 0.0, 0.0,
+            f32::from(u8::from(matches!(self.shading, Shading::Calibration))), brush_x, 0.0, 0.0,
         ];
         let mut bytes = [0; 80];
         for (field, value) in bytes.chunks_exact_mut(4).zip(values) {
@@ -223,7 +238,7 @@ impl RasterRenderer {
                 self.scene.mark_visible(leaf, &mut self.visible);
                 self.visible_surfaces.clear();
                 self.visible_surfaces.extend(self.scene.surfaces.iter().enumerate()
-                    .filter(|(_, surface)| self.visible[surface.face]).map(|(i, _)| i));
+                    .filter(|(_, surface)| surface.translating || self.visible[surface.face]).map(|(i, _)| i));
                 self.last_leaf = Some(leaf);
             }
         }
@@ -232,7 +247,8 @@ impl RasterRenderer {
         let mut triangles = 0;
         for &i in &self.visible_surfaces {
             let surface = &self.scene.surfaces[i];
-            let delta = [surface.center[0] - eye[0], surface.center[1] - eye[1], surface.center[2] - eye[2]];
+            let shift = if surface.translating { brush_x } else { 0.0 };
+            let delta = [surface.center[0] + shift - eye[0], surface.center[1] - eye[1], surface.center[2] - eye[2]];
             let z = dot(delta, forward);
             let r = surface.radius;
             if z + r < NEAR || z - r > self.range
@@ -243,13 +259,15 @@ impl RasterRenderer {
             }
             triangles += (surface.indices.end - surface.indices.start) / 3;
             let material = (surface.material, surface.page);
-            if let Some((previous, range)) = self.draws.last_mut() {
-                if *previous == material && range.end == surface.indices.start {
+            if let Some((previous, range, translating)) = self.draws.last_mut() {
+                if *previous == material && *translating == surface.translating
+                    && range.end == surface.indices.start
+                {
                     range.end = surface.indices.end;
                     continue;
                 }
             }
-            self.draws.push((material, surface.indices.clone()));
+            self.draws.push((material, surface.indices.clone(), surface.translating));
         }
 
         let background = f64::from(self.background) / 255.0;
@@ -276,12 +294,13 @@ impl RasterRenderer {
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         let mut last = None;
-        for (material, indices) in &self.draws {
+        for (material, indices, translating) in &self.draws {
             if last != Some(*material) {
                 pass.set_bind_group(1, &self.materials[material], &[]);
                 last = Some(*material);
             }
-            pass.draw_indexed(indices.clone(), 0, 0..1);
+            let instance = u32::from(*translating);
+            pass.draw_indexed(indices.clone(), 0, instance..instance + 1);
         }
         Ok(DrawStats { draws: self.draws.len(), triangles })
     }

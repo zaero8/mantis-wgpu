@@ -20,6 +20,8 @@ use std::{
 
 #[path = "pipeline/checkpoints.rs"]
 mod checkpoints;
+#[path = "pipeline/hall.rs"]
+mod hall;
 #[path = "pipeline/learning.rs"]
 mod learning;
 #[path = "pipeline/menu.rs"]
@@ -33,12 +35,14 @@ const USAGE: &str = "\
 Usage: mantis-wgpu [OPTIONS]
        mantis-wgpu menu
        mantis-wgpu learn --help
+       mantis-wgpu eval --model NAME[@REVISION] [--arena hall|hall-moving]
        mantis-wgpu models [--models-dir DIR]
        mantis-wgpu --version
 
 Commands:
     menu                       Open an interactive terminal menu.
     learn                      Train a saved LIF model. See learn --help.
+    eval                       Score a frozen model on the held-out hall.
     models                     List saved models and their latest revisions.
 
 Options:
@@ -253,6 +257,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("models") => {
             args.next();
             learning::list_models(args)
+        }
+        Some("eval") => {
+            args.next();
+            learning::evaluate(args)
         }
         Some("learn") => {
             args.next();

@@ -247,6 +247,12 @@ impl LifGpu {
     /// Explicit screenshot capture. Uses the spare current slot and preserves
     /// the preceding observation used by the controller.
     pub fn capture_raster(&mut self, camera: Camera, frame: &mut GrayFrame) -> Result<(), GpuError> {
+        self.capture_raster_with_brush_x(camera, frame, 0.0)
+    }
+
+    pub fn capture_raster_with_brush_x(
+        &mut self, camera: Camera, frame: &mut GrayFrame, brush_x: f32,
+    ) -> Result<(), GpuError> {
         self.check_ready()?;
         let dimensions = self.resolution.dimensions();
         let [width, height] = dimensions;
@@ -262,7 +268,7 @@ impl LifGpu {
         });
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let renderer = self.raster.as_mut().ok_or_else(|| GpuError::Device("attach a raster scene first".into()))?;
-        renderer.record(&self.queue, &mut encoder, camera, &self.views[self.slot])
+        renderer.record_with_brush_x(&self.queue, &mut encoder, camera, &self.views[self.slot], brush_x)
             .map_err(|error| GpuError::Device(error.to_string()))?;
         encoder.copy_texture_to_buffer(
             self.slots[self.slot].as_image_copy(),
@@ -379,7 +385,13 @@ impl LifGpu {
     pub fn exchange_raster(
         &mut self, tick: u64, motion: Option<&Motion>, camera: Camera,
     ) -> Result<Prediction, GpuError> {
-        self.exchange_observation(tick, motion, Image::Raster(camera))
+        self.exchange_raster_with_brush_x(tick, motion, camera, 0.0)
+    }
+
+    pub fn exchange_raster_with_brush_x(
+        &mut self, tick: u64, motion: Option<&Motion>, camera: Camera, brush_x: f32,
+    ) -> Result<Prediction, GpuError> {
+        self.exchange_observation(tick, motion, Image::Raster { camera, brush_x })
     }
 
     fn exchange_observation(
@@ -408,9 +420,9 @@ impl LifGpu {
                 },
                 extent(dimensions),
             ),
-            Image::Raster(camera) => {
+            Image::Raster { camera, brush_x } => {
                 let renderer = self.raster.as_mut().ok_or_else(|| GpuError::Device("attach a raster scene first".into()))?;
-                self.last_draws = renderer.record(&self.queue, &mut encoder, camera, &self.views[self.slot])
+                self.last_draws = renderer.record_with_brush_x(&self.queue, &mut encoder, camera, &self.views[self.slot], brush_x)
                     .map_err(|error| GpuError::Device(error.to_string()))?;
             }
         }
@@ -457,7 +469,16 @@ impl LifGpu {
     /// Apply one separately supplied supervisor label to the last valid probe.
     /// The GPU update buffer contains a normalized residual and no geometry.
     pub fn apply_feedback(&mut self, tick: u64, reference_depth: f32) -> Result<bool, GpuError> {
+        self.apply_feedback_with_rate(tick, reference_depth, LEARNING_RATE)
+    }
+
+    pub fn apply_feedback_with_rate(
+        &mut self, tick: u64, reference_depth: f32, learning_rate: f32,
+    ) -> Result<bool, GpuError> {
         self.check_ready()?;
+        if !learning_rate.is_finite() || learning_rate <= 0.0 {
+            return Err(GpuError::Device("invalid LIF learning rate".into()));
+        }
         if self.last_tick != Some(tick) {
             return Err(GpuError::Device("LIF feedback belongs to a different tick".into()));
         }
@@ -470,7 +491,7 @@ impl LifGpu {
         if feedback.tick != tick {
             return Err(GpuError::Device("stale LIF feedback".into()));
         }
-        let scale = LEARNING_RATE * (REFERENCE_DEPTH / reference_depth - feedback.inverse_depth) / feedback.norm;
+        let scale = learning_rate * (REFERENCE_DEPTH / reference_depth - feedback.inverse_depth) / feedback.norm;
         if !scale.is_finite() {
             return Err(GpuError::Device("nonfinite LIF feedback residual".into()));
         }
@@ -490,7 +511,7 @@ impl LifGpu {
 
 enum Image<'a> {
     Cpu(&'a GrayFrame),
-    Raster(Camera),
+    Raster { camera: Camera, brush_x: f32 },
 }
 
 fn buffer(binding: u32, resource: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
