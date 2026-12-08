@@ -299,6 +299,7 @@ impl RasterRenderer {
                 pass.set_bind_group(1, &self.materials[material], &[]);
                 last = Some(*material);
             }
+            // The vertex shader uses the first instance as its translation selector.
             let instance = u32::from(*translating);
             pass.draw_indexed(indices.clone(), 0, instance..instance + 1);
         }

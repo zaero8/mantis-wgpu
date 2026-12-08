@@ -8,8 +8,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// Version 1 identifies the 513x257, 8192-neuron depth readout layout.
-const MAGIC: &[u8; 8] = b"MANTIS\0\x01";
+// Both versions store the 513x257, 8192-neuron depth readout.
+const MAGIC_V1: &[u8; 8] = b"MANTIS\0\x01";
+const MAGIC_V2: &[u8; 8] = b"MANTIS\0\x02";
+const MAX_RECIPE_BYTES: usize = 4096;
 pub(super) const BASELINE: &str = "baseline";
 const MAX_NAME: usize = 48;
 const MAX_DELTA_DEPTH: u8 = 8;
@@ -61,6 +63,8 @@ pub(super) struct Checkpoint {
     pub id: Id,
     pub progress: Progress,
     pub weights: Vec<f32>,
+    pub encoding: Encoding,
+    pub recipe: Option<String>,
     delta_depth: u8,
 }
 
@@ -69,9 +73,49 @@ pub(super) struct Store {
     weight_count: usize,
 }
 
+pub(super) struct ModelLock {
+    #[cfg(unix)]
+    _file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl Drop for ModelLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl Store {
     pub fn new(root: PathBuf, weight_count: usize) -> Self {
         Self { root, weight_count }
+    }
+
+    pub fn lock_model(&self, name: &str) -> io::Result<ModelLock> {
+        validate_name(name)?;
+        let directory = self.root.join(name);
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(".training.lock");
+        let busy = || io::Error::new(io::ErrorKind::WouldBlock, format!("model {name} is already locked for learning"));
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+            // The open file description holds the lock until it closes.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let error = io::Error::last_os_error();
+                return Err(if error.kind() == io::ErrorKind::WouldBlock { busy() } else { error });
+            }
+            Ok(ModelLock { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            OpenOptions::new().write(true).create_new(true).open(&path).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists { busy() } else { error }
+            })?;
+            Ok(ModelLock { path })
+        }
     }
 
     pub fn latest(&self, name: &str) -> io::Result<Option<Id>> {
@@ -92,7 +136,9 @@ impl Store {
                 continue;
             };
             if number.len() == 20 && number.bytes().all(|byte| byte.is_ascii_digit()) {
-                latest = latest.max(number.parse::<u64>().map_err(|_| invalid("invalid checkpoint revision"))?);
+                if let Ok(revision) = number.parse::<u64>() {
+                    latest = latest.max(revision);
+                }
             }
         }
         Ok((latest > 0).then(|| Id { name: name.to_owned(), revision: latest }))
@@ -113,7 +159,10 @@ impl Store {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if validate_name(name).is_ok() {
-                heads.extend(self.latest(name)?);
+                match self.latest(name) {
+                    Ok(head) => heads.extend(head),
+                    Err(error) => eprintln!("Model {name} is unavailable: {error}"),
+                }
             }
         }
         Ok(heads)
@@ -126,7 +175,7 @@ impl Store {
     fn read(&self, id: &Id, remaining: u8) -> io::Result<Checkpoint> {
         validate_name(&id.name)?;
         let path = self.root.join(&id.name).join(file_name(id.revision));
-        let limit = (4 * self.weight_count + 128) as u64;
+        let limit = (4 * self.weight_count + 128 + MAX_RECIPE_BYTES) as u64;
         let mut bytes = Vec::new();
         File::open(&path).map_err(|error| {
             io::Error::new(error.kind(), format!("open checkpoint {id}: {error}"))
@@ -134,7 +183,11 @@ impl Store {
         if bytes.len() as u64 > limit {
             return Err(invalid("checkpoint exceeds the size limit for this model"));
         }
-        let mut data = bytes.strip_prefix(MAGIC.as_slice()).ok_or_else(|| invalid("unsupported checkpoint version"))?;
+        let mut data = bytes.as_slice();
+        let version = word::<8>(&mut data)?;
+        if &version != MAGIC_V1 && &version != MAGIC_V2 {
+            return Err(invalid("unsupported checkpoint version"));
+        }
         let encoding = word::<1>(&mut data)?[0];
         let progress = Progress {
             episodes: u64::from_le_bytes(word(&mut data)?),
@@ -142,19 +195,33 @@ impl Store {
         };
         let revision = u64::from_le_bytes(word(&mut data)?);
         let name_len = usize::from(word::<1>(&mut data)?[0]);
-        let (name, payload) = data.split_at_checked(name_len).ok_or_else(|| invalid("truncated checkpoint parent"))?;
+        let (name, mut payload) = data.split_at_checked(name_len).ok_or_else(|| invalid("truncated checkpoint parent"))?;
         let name = std::str::from_utf8(name).map_err(|_| invalid("invalid checkpoint parent name"))?;
         if revision != 0 {
             validate_name(name)?;
         } else if !name.is_empty() {
             return Err(invalid("invalid checkpoint parent revision"));
         }
-        let (weights, delta_depth) = match encoding {
+        let (recipe, fingerprint) = if &version == MAGIC_V2 {
+            let fingerprint = u64::from_le_bytes(word(&mut payload)?);
+            let length = usize::from(u16::from_le_bytes(word(&mut payload)?));
+            if length > MAX_RECIPE_BYTES {
+                return Err(invalid("checkpoint recipe exceeds its size limit"));
+            }
+            let (recipe, remaining_payload) = payload.split_at_checked(length)
+                .ok_or_else(|| invalid("truncated checkpoint recipe"))?;
+            payload = remaining_payload;
+            let recipe = std::str::from_utf8(recipe).map_err(|_| invalid("invalid checkpoint recipe"))?;
+            (Some(recipe.to_owned()), Some(fingerprint))
+        } else {
+            (None, None)
+        };
+        let (weights, encoding, delta_depth) = match encoding {
             b'F' if payload.len() == 4 * self.weight_count => {
                 let weights = payload.chunks_exact(4).map(|bytes| {
                     f32::from_le_bytes(bytes.try_into().expect("four-byte weight"))
                 }).collect();
-                (weights, 0)
+                (weights, Encoding::Full, 0)
             }
             b'D' if remaining > 0 && revision > 0 && payload.len().is_multiple_of(8) => {
                 let parent = self.read(&Id { name: name.to_owned(), revision }, remaining - 1)?;
@@ -168,19 +235,22 @@ impl Store {
                     weights[index] = f32::from_le_bytes(entry[4..].try_into().expect("four-byte weight"));
                     previous = Some(index);
                 }
-                (weights, parent.delta_depth + 1)
+                (weights, Encoding::Delta, parent.delta_depth + 1)
             }
             _ => return Err(invalid("invalid checkpoint payload or delta chain")),
         };
         if weights.iter().any(|weight| !weight.is_finite()) {
             return Err(invalid("nonfinite checkpoint weight"));
         }
-        Ok(Checkpoint { id: id.clone(), progress, weights, delta_depth })
+        if fingerprint.is_some_and(|expected| expected != weights_fingerprint(&weights)) {
+            return Err(invalid("checkpoint weight fingerprint does not match"));
+        }
+        Ok(Checkpoint { id: id.clone(), progress, weights, encoding, recipe, delta_depth })
     }
 
     pub fn save(
         &self, id: Id, progress: Progress, weights: Vec<f32>,
-        parent: Option<&Checkpoint>, preferred: Encoding,
+        parent: Option<&Checkpoint>, preferred: Encoding, recipe: Option<&str>,
     ) -> io::Result<(Checkpoint, Encoding)> {
         validate_name(&id.name)?;
         if weights.len() != self.weight_count || weights.iter().any(|weight| !weight.is_finite()) {
@@ -193,8 +263,11 @@ impl Store {
             (Some(_), Some(parent)) => (Encoding::Delta, b'D', parent.delta_depth + 1),
             _ => (Encoding::Full, b'F', 0),
         };
-        let mut bytes = Vec::with_capacity(weights.len() * 4 + 128);
-        bytes.extend_from_slice(MAGIC);
+        if recipe.is_some_and(|value| value.len() > MAX_RECIPE_BYTES) {
+            return Err(invalid("checkpoint recipe exceeds its size limit"));
+        }
+        let mut bytes = Vec::with_capacity(weights.len() * 4 + 128 + recipe.map_or(0, str::len));
+        bytes.extend_from_slice(if recipe.is_some() { MAGIC_V2 } else { MAGIC_V1 });
         bytes.push(marker);
         bytes.extend_from_slice(&progress.episodes.to_le_bytes());
         bytes.extend_from_slice(&progress.updates.to_le_bytes());
@@ -202,15 +275,30 @@ impl Store {
         bytes.extend_from_slice(&revision.to_le_bytes());
         bytes.push(name.len() as u8);
         bytes.extend_from_slice(name.as_bytes());
+        if let Some(recipe) = recipe {
+            bytes.extend_from_slice(&weights_fingerprint(&weights).to_le_bytes());
+            bytes.extend_from_slice(&(recipe.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(recipe.as_bytes());
+        }
         match delta {
             Some(delta) => bytes.extend(delta),
             None => bytes.extend(weights.iter().flat_map(|weight| weight.to_le_bytes())),
         }
-        publish(&self.root.join(&id.name), &file_name(id.revision), &bytes).map_err(|error| {
-            io::Error::new(error.kind(), format!("save checkpoint {id}: {error}"))
+        let sync_error = publish(&self.root.join(&id.name), &file_name(id.revision), &bytes).map_err(|error| {
+            io::Error::new(error.kind(), format!("publish checkpoint {id}: {error}"))
         })?;
-        Ok((Checkpoint { id, progress, weights, delta_depth }, encoding))
+        if let Some(error) = sync_error {
+            eprintln!("Checkpoint {id} was published, but its directory could not be synced: {error}");
+        }
+        Ok((Checkpoint { id, progress, weights, encoding, recipe: recipe.map(str::to_owned), delta_depth }, encoding))
     }
+}
+
+pub(super) fn weights_fingerprint(weights: &[f32]) -> u64 {
+    // FNV-1a over the little-endian IEEE 754 bytes.
+    weights.iter().flat_map(|value| value.to_le_bytes()).fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
 }
 
 pub(super) fn validate_name(name: &str) -> io::Result<()> {
@@ -251,7 +339,8 @@ fn sparse_delta(previous: &[f32], current: &[f32]) -> Option<Vec<u8>> {
     Some(delta)
 }
 
-fn publish(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+// Return post-publication sync failures separately from a failed publication.
+fn publish(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<Option<io::Error>> {
     fs::create_dir_all(directory)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -269,9 +358,11 @@ fn publish(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     for ancestor in directory.ancestors().take(3) {
         let path = if ancestor.as_os_str().is_empty() { Path::new(".") } else { ancestor };
-        File::open(path)?.sync_all()?;
+        if let Err(error) = File::open(path).and_then(|file| file.sync_all()) {
+            return Ok(Some(io::Error::new(error.kind(), format!("{}: {error}", path.display()))));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -304,11 +395,11 @@ mod tests {
         let baseline = id(BASELINE, 1);
         let branch = id("branch", 1);
         let resumed = id("branch", 2);
-        let (parent, _) = store.save(baseline.clone(), Progress::default(), vec![0.0; 8], None, Encoding::Full).unwrap();
+        let (parent, _) = store.save(baseline.clone(), Progress::default(), vec![0.0; 8], None, Encoding::Full, None).unwrap();
         let mut weights = parent.weights.clone();
         weights[5] = -0.0;
         let progress = Progress { episodes: 1, updates: 8 };
-        let (_, encoding) = store.save(branch.clone(), progress, weights, Some(&parent), Encoding::Delta).unwrap();
+        let (_, encoding) = store.save(branch.clone(), progress, weights, Some(&parent), Encoding::Delta, None).unwrap();
         assert_eq!(encoding, Encoding::Delta);
         assert_eq!(store.latest("branch").unwrap(), Some(branch.clone()));
 
@@ -319,7 +410,7 @@ mod tests {
         let mut weights = saved.weights.clone();
         weights[3] = 1.25;
         let progress = Progress { episodes: 2, updates: 17 };
-        store.save(resumed.clone(), progress, weights, Some(&saved), Encoding::Delta).unwrap();
+        store.save(resumed.clone(), progress, weights, Some(&saved), Encoding::Delta, None).unwrap();
         assert_eq!(store.latest("branch").unwrap(), Some(resumed.clone()));
         let final_weights = store.load(&resumed).unwrap().weights;
         assert_eq!(final_weights[3], 1.25);
@@ -332,12 +423,12 @@ mod tests {
     fn dense_and_long_deltas_become_portable_full_snapshots() {
         let dir = TestDirectory::new();
         let store = Store::new(dir.0.clone(), 8);
-        let (baseline, _) = store.save(id(BASELINE, 1), Progress::default(), vec![0.0; 8], None, Encoding::Full).unwrap();
-        let (dense, encoding) = store.save(id("dense", 1), Progress::default(), vec![1.0; 8], Some(&baseline), Encoding::Delta).unwrap();
+        let (baseline, _) = store.save(id(BASELINE, 1), Progress::default(), vec![0.0; 8], None, Encoding::Full, None).unwrap();
+        let (dense, encoding) = store.save(id("dense", 1), Progress::default(), vec![1.0; 8], Some(&baseline), Encoding::Delta, None).unwrap();
         assert_eq!(encoding, Encoding::Full);
         let mut parent = baseline;
         for index in 1..=u64::from(MAX_DELTA_DEPTH) + 1 {
-            let (saved, encoding) = store.save(id("chain", index), Progress::default(), vec![0.0; 8], Some(&parent), Encoding::Delta).unwrap();
+            let (saved, encoding) = store.save(id("chain", index), Progress::default(), vec![0.0; 8], Some(&parent), Encoding::Delta, None).unwrap();
             assert_eq!(encoding, if index <= u64::from(MAX_DELTA_DEPTH) { Encoding::Delta } else { Encoding::Full });
             assert_eq!(store.load(&saved.id).unwrap().weights, saved.weights);
             parent = saved;
@@ -354,16 +445,68 @@ mod tests {
         let store = Store::new(dir.0.clone(), 8);
         let progress = Progress::default();
         assert!(Store::new(dir.0.join("missing"), 8).model_heads().unwrap().is_empty());
-        store.save(id("alpha", 1), progress, vec![1.0; 8], None, Encoding::Full).unwrap();
-        store.save(id("alpha", 2), progress, vec![2.0; 8], None, Encoding::Full).unwrap();
-        store.save(id("zeta", 1), progress, vec![3.0; 8], None, Encoding::Full).unwrap();
+        store.save(id("alpha", 1), progress, vec![1.0; 8], None, Encoding::Full, None).unwrap();
+        store.save(id("alpha", 2), progress, vec![2.0; 8], None, Encoding::Full, None).unwrap();
+        store.save(id("zeta", 1), progress, vec![3.0; 8], None, Encoding::Full, None).unwrap();
         fs::create_dir(dir.0.join("alpha").join(file_name(3))).unwrap();
         fs::create_dir(dir.0.join("random-folder")).unwrap();
         fs::write(dir.0.join("README.txt"), "unrelated").unwrap();
         fs::write(dir.0.join("alpha").join(".pending-42"), "incomplete").unwrap();
+        fs::write(dir.0.join("alpha").join("99999999999999999999.mck"), "out of range").unwrap();
         let mut heads = store.model_heads().unwrap();
         heads.sort_by(|left, right| left.name.cmp(&right.name));
         assert_eq!(heads, vec![id("alpha", 2), id("zeta", 1)]);
+    }
+
+    #[test]
+    fn a_second_writer_cannot_start_for_the_same_model() {
+        let dir = TestDirectory::new();
+        let store = Store::new(dir.0.clone(), 8);
+        let writer = store.lock_model("visor").unwrap();
+        assert!(matches!(store.lock_model("visor"), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        assert!(store.lock_model("another-model").is_ok());
+        drop(writer);
+        assert!(store.lock_model("visor").is_ok());
+    }
+
+    #[test]
+    fn corrupted_payload_cannot_be_loaded_as_weights() {
+        let dir = TestDirectory::new();
+        let store = Store::new(dir.0.clone(), 8);
+        let checkpoint = id("visor", 1);
+        store.save(checkpoint.clone(), Progress::default(), vec![1.0; 8], None, Encoding::Full, None).unwrap();
+        let path = dir.0.join("visor").join(file_name(1));
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(store.load(&checkpoint), Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        let mut bytes = bytes;
+        let last_weight = bytes.len() - 4;
+        bytes[last_weight..].copy_from_slice(&f32::NAN.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(store.load(&checkpoint), Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn version_two_deltas_can_reopen_version_one_parents() {
+        let dir = TestDirectory::new();
+        let store = Store::new(dir.0.clone(), 8);
+        let (parent, _) = store.save(id("visor", 1), Progress::default(), vec![1.0; 8], None, Encoding::Full, None).unwrap();
+        let mut weights = parent.weights.clone();
+        weights[1] = 2.0;
+        let recipe = "arena=hall-moving\nlearning_rate=0.016\n";
+        let revision = id("visor", 2);
+        store.save(revision.clone(), Progress::default(), weights.clone(), Some(&parent), Encoding::Delta, Some(recipe)).unwrap();
+        let reopened = store.load(&revision).unwrap();
+        assert_eq!(reopened.recipe.as_deref(), Some(recipe));
+        assert_eq!(reopened.weights, weights);
+        assert_eq!(reopened.encoding, Encoding::Delta);
+        assert!(store.load(&parent.id).unwrap().recipe.is_none());
+        let path = dir.0.join("visor").join(file_name(2));
+        let mut bytes = fs::read(&path).unwrap();
+        let last_weight = bytes.len() - 4;
+        bytes[last_weight..].copy_from_slice(&3.0_f32.to_le_bytes());
+        fs::write(path, bytes).unwrap();
+        assert!(matches!(store.load(&revision), Err(error) if error.to_string().contains("fingerprint")));
     }
 
     #[test]
@@ -371,8 +514,8 @@ mod tests {
         let dir = TestDirectory::new();
         let store = Store::new(dir.0.clone(), 8);
         let file = id("run", 1);
-        store.save(file.clone(), Progress::default(), vec![1.0; 8], None, Encoding::Full).unwrap();
-        let result = store.save(file.clone(), Progress::default(), vec![2.0; 8], None, Encoding::Full);
+        store.save(file.clone(), Progress::default(), vec![1.0; 8], None, Encoding::Full, None).unwrap();
+        let result = store.save(file.clone(), Progress::default(), vec![2.0; 8], None, Encoding::Full, None);
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists));
         assert_eq!(store.load(&file).unwrap().weights, vec![1.0; 8]);
         assert_eq!(fs::read_dir(dir.0.join("run")).unwrap().count(), 1);

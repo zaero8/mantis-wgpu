@@ -133,9 +133,29 @@ pub(crate) fn connect_device(
         backends: wgpu::Backends::VULKAN,
         ..Default::default()
     });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .map_err(|error| GpuError::Adapter(error.to_string()))?;
+    let adapter = match std::env::var("WGPU_ADAPTER_NAME") {
+        Ok(name) => {
+            let filter = name.trim().to_lowercase();
+            if filter.is_empty() {
+                return Err(GpuError::Adapter("WGPU_ADAPTER_NAME is empty".into()));
+            }
+            let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN);
+            let available: Vec<_> = adapters.iter().map(|adapter| adapter.get_info().name).collect();
+            adapters.into_iter().find(|adapter| adapter.get_info().name.to_lowercase().contains(&filter))
+                .ok_or_else(|| GpuError::Adapter(format!(
+                    "no Vulkan adapter matches WGPU_ADAPTER_NAME={name:?}; available: {available:?}",
+                )))?
+        }
+        Err(std::env::VarError::NotPresent) => {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .map_err(|error| GpuError::Adapter(error.to_string()))?
+        }
+        Err(error) => return Err(GpuError::Adapter(format!("invalid WGPU_ADAPTER_NAME: {error}"))),
+    };
     let info = adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu {
+        eprintln!("Vulkan adapter {} is a CPU device. Rendering and learning may be slower.", info.name);
+    }
     let limits = wgpu::Limits::downlevel_defaults();
     if adapter.limits().max_storage_buffers_per_shader_stage < storage_buffers {
         return Err(GpuError::Device(format!(

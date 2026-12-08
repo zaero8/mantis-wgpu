@@ -4,7 +4,10 @@ use crate::controller::{
     sensor_header, IntentPacket, ProtocolError, SensorFrame, SensorResolution, INTENT_BYTES, SENSOR_HEADER_BYTES,
 };
 use crate::gpu::{connect_device, read_device_result, with_device_readback, GpuError};
-use crate::lif::{Population, Weights, LEARNING_RATE, REFERENCE_DEPTH};
+use crate::lif::{
+    bounded_depth, valid_learning_rate, Population, Weights, DEFAULT_DEPTH_RANGE,
+    LEARNING_RATE, MAX_INVERSE_DEPTH, REFERENCE_DEPTH,
+};
 use crate::GrayFrame;
 use mantis_cpu_renderer::Camera;
 use mantis_wgpu_renderer::{extent, DrawStats, RasterRenderer, Scene, Shading, LUMA_FORMAT};
@@ -108,6 +111,7 @@ pub struct LifGpu {
     learn: Stage,
     resolution: SensorResolution,
     population: Population,
+    depth_range: f32,
     sense_workgroups: u32,
     workgroups: u32,
     slot: usize,
@@ -172,7 +176,7 @@ impl LifGpu {
         ];
         let [first, second] = &slots;
         let views = [first.create_view(&Default::default()), second.create_view(&Default::default())];
-        let observation = make("LIF observation header", SENSOR_HEADER_BYTES, writable);
+        let observation = make("LIF observation and readout bounds", SENSOR_HEADER_BYTES + 8, writable);
         let control = make("LIF history, sampling and channel centers", (3 + channels) * 4, writable);
         let features = make("LIF motion channels", (features_count + channels + 1) * 4, storage);
         let cells = make("LIF membrane and traces", bank_bytes, checkpointable);
@@ -213,11 +217,20 @@ impl LifGpu {
             _instance: instance, info, device, queue, slots, views, observation,
             raster: None, last_draws: DrawStats::default(), control, cells, weights, output, feedback, readback,
             sense, integrate, decide, learn,
-            resolution, population, sense_workgroups, workgroups, slot: 0, last_tick: None,
+            resolution, population, depth_range: DEFAULT_DEPTH_RANGE, sense_workgroups, workgroups, slot: 0, last_tick: None,
             pending_feedback: None, owner: Arc::new(()), weights_version: 0, faulted: false,
         };
+        controller.set_depth_range(DEFAULT_DEPTH_RANGE);
         controller.reset();
         Ok(controller)
+    }
+
+    fn set_depth_range(&mut self, range: f32) {
+        self.depth_range = range;
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&(REFERENCE_DEPTH / range).to_le_bytes());
+        bytes[4..].copy_from_slice(&MAX_INVERSE_DEPTH.to_le_bytes());
+        self.queue.write_buffer(&self.observation, SENSOR_HEADER_BYTES as u64, &bytes);
     }
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
@@ -235,6 +248,7 @@ impl LifGpu {
             return Err(GpuError::Device(format!("raster pipeline validation: {error}")));
         }
         self.raster = Some(renderer.map_err(|error| GpuError::Device(error.to_string()))?);
+        self.set_depth_range(range);
         self.owner = Arc::new(());
         self.reset();
         Ok(())
@@ -288,9 +302,14 @@ impl LifGpu {
         })
     }
 
-    /// Read the durable model parameters after all queued feedback has completed.
+    /// Count feedback submissions since this controller was created.
+    pub fn training_updates(&self) -> u64 {
+        self.weights_version
+    }
+
+    /// Read the model parameters after all queued feedback has completed.
+    /// This uses an independent readback after a failed observation exchange.
     pub fn read_weights(&self) -> Result<Vec<f32>, GpuError> {
-        self.check_ready()?;
         let size = self.weights.size();
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("LIF weights readback"),
@@ -435,7 +454,7 @@ impl LifGpu {
         let packet = IntentPacket::decode(&bytes[..INTENT_BYTES], tick)?;
         let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("valid output word"));
         let inverse_depth = f32::from_bits(word(16));
-        let status = match word(20) {
+        let mut status = match word(20) {
             0 => DepthStatus::Primed,
             1 => DepthStatus::InvalidProbe,
             2 => DepthStatus::Estimate,
@@ -444,20 +463,21 @@ impl LifGpu {
             _ => return Err(GpuError::Device("invalid LIF depth status".into())),
         };
         let norm = f32::from_bits(word(24));
-        if !inverse_depth.is_finite() || !norm.is_finite() || norm < 1.0 {
-            return Err(GpuError::Device("nonfinite LIF readout or invalid trace norm".into()));
+        if !norm.is_finite() || norm < 1.0 {
+            return Err(GpuError::Device("invalid LIF trace norm".into()));
         }
-        let depth = match status {
-            DepthStatus::Estimate => {
-                let depth = REFERENCE_DEPTH / inverse_depth;
-                if !depth.is_finite() || depth <= 0.0 {
-                    return Err(GpuError::Device("invalid LIF depth estimate".into()));
-                }
-                Some(depth)
+        let depth = if status == DepthStatus::Estimate {
+            let depth = bounded_depth(inverse_depth, self.depth_range);
+            if depth.is_none() {
+                status = DepthStatus::InvalidReadout;
             }
-            _ => None,
+            depth
+        } else {
+            None
         };
-        if matches!(status, DepthStatus::Estimate | DepthStatus::InvalidReadout) {
+        if inverse_depth.abs() <= MAX_INVERSE_DEPTH
+            && matches!(status, DepthStatus::Estimate | DepthStatus::InvalidReadout)
+        {
             self.pending_feedback = Some(Feedback { tick, inverse_depth, norm });
         }
         self.slot ^= 1;
@@ -476,8 +496,8 @@ impl LifGpu {
         &mut self, tick: u64, reference_depth: f32, learning_rate: f32,
     ) -> Result<bool, GpuError> {
         self.check_ready()?;
-        if !learning_rate.is_finite() || learning_rate <= 0.0 {
-            return Err(GpuError::Device("invalid LIF learning rate".into()));
+        if !valid_learning_rate(learning_rate) {
+            return Err(GpuError::Device("LIF learning rate must be between 0 and 2, exclusive".into()));
         }
         if self.last_tick != Some(tick) {
             return Err(GpuError::Device("LIF feedback belongs to a different tick".into()));

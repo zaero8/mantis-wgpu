@@ -2,7 +2,7 @@
 
 Project Mantis is a headless simulation built on a simplified Rust port of the Aogera EVO game engine. A synthetic organism receives grayscale images and its achieved body motion. A leaky integrate-and-fire (LIF) neuron controller running in WGSL emits movement intentions. The CPU advances the 3D world, resolves collision, and records reference measurements for the supervisor.
 
-Version **0.2.3** adds static and moving-brush training halls, evaluation of saved checkpoints, and an adjustable learning rate. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. [Changelog](CHANGELOG.md) · [GPU renderer guide](documentation/GPU_RENDERER.md)
+Version **0.2.4** adds checkpoint recovery, records how Visor revisions were trained, and expands held-out evaluation with coverage, fallback error, and motion controls. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. [Changelog](CHANGELOG.md) · [GPU renderer guide](documentation/GPU_RENDERER.md)
 
 ## Start from the terminal
 
@@ -12,11 +12,11 @@ Use Cargo, a native linker, and a Vulkan-capable driver. The recorded baseline u
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 ```
 
-Choose the GPU baseline, CPU reference, scripted corridor, a custom run, or Learning. Each ordinary menu trial gets a fresh numbered directory under the workspace's sibling `mantis-wgpu-results/`, for example `../mantis-wgpu-results/baseline-001/`. The menu reopens when the run finishes. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
+Each ordinary menu trial gets a fresh numbered directory under the workspace's sibling `mantis-wgpu-results/`, such as `../mantis-wgpu-results/baseline-001/`. Set `MANTIS_DATA_DIR` to choose a different base for both models and results. On a machine with several Vulkan adapters, set `WGPU_ADAPTER_NAME` to a substring of the adapter name. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
 
 ## Train and evaluate Visor
 
-Use **5 Learning** or `learn` to train a model. The `models` command lists saved models. Use a name such as `visor` for the model and an ID such as `visor@1` to select a specific saved checkpoint. The built-in readout starts fitted to synthetic planar depth examples. Checkpoints live under the sibling `models/` directory and can be saved as full snapshots or deltas.
+Use **5 Learning** or `learn` to train a model, **6 List saved models** or `models` to browse revisions, and **7 Evaluate a model** or `eval` to score a frozen model. Use a name such as `visor` for the model and an ID such as `visor@1` to select a specific saved checkpoint. The built-in readout starts fitted to synthetic planar depth examples. Checkpoints live under the sibling `models/` directory when launched from the checkout. They can be saved as full snapshots or deltas.
 
 Start a new `visor` model in the static hall, then evaluate its first saved revision.
 
@@ -29,6 +29,10 @@ cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- \
 ```
 
 The moving-brush hall shifts a textured panel between probes. Both images in each probe use the same brush pose. Use `--arena hall-moving` to train and evaluate on that setup. Both halls default to a learning rate of `0.016`. Set `--learning-rate` to test a different rate. [CLI reference](documentation/CLI.md#train-and-evaluate-in-the-vision-hall)
+
+Use `mantis-wgpu models --show visor@1` to inspect a revision. New format 2 checkpoints record the starting revision, arena, learning rate, probe offset, and Vulkan adapter. Mantis 0.2.4 can load existing format 1 models. Reading the new files requires a format 2 reader.
+
+When comparing revisions, use the same held-out arena, step length, and adapter. Read depth MAE alongside coverage and fallback MAE. Fallback MAE assigns the 64-map-unit constant to probes where the model abstains. [Evaluation flags](documentation/CLI.md#evaluation-metrics-and-controls)
 
 ## Run the baseline directly
 
@@ -44,7 +48,7 @@ The command runs **48 fixed ticks** in the built-in calibration room and writes 
 | `trial.csv` | The originating and completed tick, selected intention, achieved body motion, and the CPU evaluator's center-ray depth |
 | `lif_predictions.csv` | The LIF status and depth estimate, reference depth, and feedback flag for each observation tick |
 
-In the recorded RX 580 baseline, the full loop averaged **0.285 ms per tick**. Calibration returned estimates for **144 of 144 held-out planar probes**, with a mean absolute error of **13.00 map units**. In the live trial, the organism held at **20 map units** from the wall with zero blocked forward commands. The calibration score describes the planar test set. The live CSVs record the resulting behavior.
+In a recorded RX 580 run before 0.2.4, the full loop averaged **0.285 ms per tick**. Calibration returned estimates for **144 of 144 held-out planar probes**, with a mean absolute error of **13.00 map units**. In the live trial, the organism held at **20 map units** from the wall with zero blocked forward commands. The calibration score describes the planar test set. The live CSVs record the resulting behavior.
 
 ## Compare configurations
 
@@ -98,11 +102,12 @@ Online feedback is off by default. When enabled in the calibration room, the CPU
 | `mantis_lab` | Arena, sensor, controller, evaluator, trial output, and model checkpoints |
 
 ```sh
-cargo test --release --workspace
-cargo test --release -p mantis_lab --test lif_vulkan -- --ignored
-cargo test --release -p mantis_lab --test raster_vulkan -- --ignored
+cargo test --release --locked --workspace
+cargo test --release --locked -p mantis_lab --test lif_vulkan -- --ignored
+cargo test --release --locked -p mantis_lab --test raster_vulkan -- --ignored
+cargo test --release --locked -p mantis_lab --test pipeline_cli moving_hall_train_save_and_evaluate -- --ignored
 ```
 
-The two ignored suites need a Vulkan adapter. They cover inference and feedback, CPU and GPU calibration image agreement, baked materials, and the 8,192-neuron raster path.
+The ignored tests need a Vulkan adapter. They cover inference and feedback, calibration image agreement, baked materials, and the 8,192-neuron raster path. The pipeline test trains, saves, reloads, and evaluates a moving-hall model.
 
 [Original Quake source](https://github.com/id-Software/Quake/tree/master/WinQuake).

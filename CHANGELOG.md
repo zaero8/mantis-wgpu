@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.4
+
+- Expanded hall evaluation with median absolute error, inverse-depth MAE, coverage, and fallback MAE across all probes. Added depth bands, configurable lateral steps, and no-motion and shuffled-frame controls.
+- Marked estimates beyond the sensor range as invalid readouts. Limited normalized LMS learning rates to the open interval from 0 to 2 and added a warning above 1.
+- Added a writer lock per model, a checkpoint on Ctrl-C during active training on Unix, and recovery saves after training errors when the weights correspond to completed episodes.
+- Added format 2 `.mck` checkpoints with weight fingerprints and training settings. Existing format 1 checkpoints remain readable and can serve as delta parents. Evaluation now pins the built-in `baseline@1` on first use.
+- Added `models --show NAME[@REVISION]` for checkpoint details and `learn --probe-start N` for aligned hall runs. The menu now lists and evaluates models and accepts a custom learning rate.
+- Added runtime output and model locations, explicit Vulkan adapter selection, a warning for CPU Vulkan devices, stricter input validation, and a check that moving faces match the collision brush's X bounds.
+- Added tests for corrupted checkpoints, competing writers, mixed checkpoint formats, and a Vulkan train, save, reload, and evaluation run.
+
 ## 0.2.3
 
 - Added a static BSP29 training hall with 216 scripted depth probes and a separate held-out hall with 48 probes.

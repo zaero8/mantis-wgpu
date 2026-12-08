@@ -1,4 +1,4 @@
-# Project Mantis 0.2.3 CLI reference
+# Project Mantis 0.2.4 CLI reference
 
 The `mantis-wgpu` executable runs fixed-tick trials and can train a saved LIF model across multiple episodes. Use the terminal menu for interactive experiments or pass flags for repeatable commands and scripts.
 
@@ -16,6 +16,8 @@ cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- models
 
 The first `--` separates Cargo's options from Mantis's arguments. The bundled Cargo configuration places the release executable in `../mantis-wgpu-target/release/`. When running that executable directly, omit the Cargo command and the separator. On Windows the executable has an `.exe` extension.
 
+To check which executable you are using, run `mantis-wgpu --version`. This release prints `mantis-wgpu 0.2.4`.
+
 ## Terminal menu
 
 | Selection | Run |
@@ -25,6 +27,8 @@ The first `--` separates Cargo's options from Mantis's arguments. The bundled Ca
 | `3` | Scripted corridor at 65 × 33 with CPU rendering |
 | `4` | Custom run with prompts for the relevant controller, renderer, sensor, population, map, and trial settings |
 | `5` | Learning setup for a new or existing model |
+| `6` | List saved models and their latest revisions |
+| `7` | Evaluate a saved revision and write an evaluation CSV in a numbered results directory |
 | `h` | Show command-line help |
 | `q` | Exit |
 
@@ -32,13 +36,13 @@ Press Enter to accept a default inside the custom setup. Type `:back` to discard
 
 ## Learning sessions
 
-Select **5 Learning**. First choose **clone** to start a new named model from a checkpoint, or **continue** to resume an existing model. Choose the model by number or name. Clone also accepts an explicit revision such as `depth-lab@2`. Then choose the arena, select **full** or **delta**, set the episode count per batch, and set the autosave interval. After a batch, `c` runs another batch, `s` saves and runs another batch, and `q` saves and returns to the menu. An autosave at that same boundary satisfies the manual save.
+Select **5 Learning**. First choose **clone** to start a new named model from a checkpoint, or **continue** to resume an existing model. Choose the model by number or name. Clone also accepts an explicit revision such as `depth-lab@2`. Then choose the arena, checkpoint format, learning rate, episode count per batch, and autosave interval. After a batch, `c` runs another batch, `s` saves and runs another batch, and `q` saves and returns to the menu. An autosave at that same boundary satisfies the manual save.
 
 The learning arenas use GPU rendering at 513 × 257, 8,192 LIF neurons, and supervisor depth feedback. The default calibration arena runs 48 ticks from the room spawn. The two hall modes run one scripted lateral probe per episode across multiple starting poses. Each episode resets transient LIF state and keeps the working readout weights in VRAM. Resume starts with a new episode. A regular trial with `--lif-feedback` keeps its weight updates for that trial. Use `learn` or **5 Learning** to save them across sessions.
 
 ### Checkpoint formats
 
-A full version 1 `.mck` stores 8,192 readout weights and one bias as 32-bit floats. The header records training episode and update counts and the parent revision when available. A delta records weight indices and their new values and uses its parent to reconstruct the full readout. The built-in baseline is fitted to synthetic depth examples and starts with zero online training episodes.
+A full `.mck` stores 8,192 readout weights and one bias as 32-bit floats. The header records training episode and update counts and the parent revision when available. A delta records weight indices and their new values and uses its parent to reconstruct the full readout. The built-in baseline is fitted to synthetic depth examples and starts with zero online training episodes.
 
 | Format | Behavior | When to choose it |
 | --- | --- | --- |
@@ -47,9 +51,13 @@ A full version 1 `.mck` stores 8,192 readout weights and one bias as 32-bit floa
 
 ### Model folder
 
-Mantis looks for `models/` beside the workspace used to build the executable. Each model is a named subfolder with numbered `.mck` checkpoint files. The menu and `mantis-wgpu models` show each model's latest revision in alphabetical order, with the built-in baseline first. An unreadable checkpoint or missing delta parent is shown as unavailable. Older revisions can still be cloned by name and revision.
+When launched from the checkout, Mantis looks for `models/` beside the workspace. When launched elsewhere, it uses the executable's directory as the base. Set `MANTIS_DATA_DIR` to override the base for both models and results, or pass `--models-dir DIR` to override just the model directory. Each model is a named subfolder with numbered `.mck` checkpoint files. The menu and `mantis-wgpu models` show each model's latest revision in alphabetical order, with the built-in baseline first. An unreadable checkpoint or missing delta parent is shown as unavailable. Older revisions can still be cloned by name and revision.
 
-The first clone from the built-in baseline saves the shared `baseline@1` checkpoint. Later sessions reuse it. Each save publishes a new numbered file in the model’s folder. For example, `visor` refers to the latest saved revision, and `visor@1` selects its first checkpoint. Use an exact revision when comparing training runs. An interruption can lose the episodes since the latest successful save. Checkpoint publishing needs a filesystem with hard-link support.
+The first time you clone, evaluate, or inspect the built-in baseline with `models --show baseline`, Mantis saves the shared `baseline@1` checkpoint if it has yet to be created. Later sessions reuse it. Each save publishes a new numbered file in the model’s folder. The name `visor` refers to its latest saved revision. Use `visor@1` to select its first checkpoint. Checkpoint publishing needs a filesystem with hard-link support.
+
+`mantis-wgpu models --show visor@2` prints the checkpoint's encoding, progress, and FNV-1a weight fingerprint. New checkpoints use format 2 and include the starting revision and its fingerprint, arena, learning rate, probe order and offset, adapter and driver details, project version, and the requested checkpoint settings. Format 1 files can still be loaded and used as delta parents. External readers need format 2 support to open newly written checkpoints. Compare runs on the same GPU and driver when possible because floating-point calculations can differ across adapters.
+
+Only one learning session can write a given model at a time. On Unix, Ctrl-C during training finishes the current episode and saves completed work before ending the session. After a training error, Mantis attempts a recovery save when the weights still correspond to completed episodes. If recovery fails it reports the unsaved work and the last checkpoint. A force kill or device failure can still lose unsaved updates. Unix releases the advisory lock when the process exits. On other platforms an abrupt exit may leave a `.training.lock` file. Remove it only after verifying that the model has no active writer.
 
 If `models/` is absent, Mantis uses an existing sibling `mantis-wgpu-memory/` directory. You can rename that directory to `models/` as a unit to keep the parent revisions together. When both directories exist, `models/` is the default. Use `mantis-wgpu models --models-dir ../mantis-wgpu-memory` to list the old directory explicitly.
 
@@ -64,10 +72,11 @@ Run `mantis-wgpu learn --help` for the training flags or `mantis-wgpu models --h
 | `--from MODEL[@REVISION]` | Source in clone mode. Use `baseline` by default, a model name for its latest revision, or an exact source such as `depth-lab@2`. |
 | `--checkpoint full\|delta` | Checkpoint format. Default `full`. |
 | `--arena calibration\|hall\|hall-moving` | Choose the original calibration room, static hall, or moving-brush hall. Default `calibration`. |
-| `--learning-rate RATE` | Positive finite rate for weight updates. Default `0.016` for either hall and `0.08` for calibration. Each session prints the rate it uses. Pass the same flag again when resuming with a custom rate. |
+| `--learning-rate RATE` | Finite normalized LMS rate strictly between 0 and 2. Values above 1 can oscillate on repeated probes. Default `0.016` for either hall and `0.08` for calibration. Each session prints the rate it uses. Pass the same flag again when resuming with a custom rate. |
+| `--probe-start N` | Start either hall at a chosen probe index, wrapping at the end of the training suite. By default the hall uses the model’s cumulative episode count. Use `--probe-start 0` for an explicitly aligned comparison. |
 | `--episodes N` | Positive number of episodes in the direct session. Default 10. |
 | `--checkpoint-every N` | Autosave interval in episodes. Default 10. Use `0` to save only at session end in direct mode. |
-| `--models-dir DIR` | Override the default model checkpoint directory. Accepted by `learn`, `models`, and `eval`. `--memory-dir` is an alias. |
+| `--models-dir DIR` | Override the default model checkpoint directory for `learn`, `models`, `eval`, or `menu`. The first three commands also accept `--memory-dir`. |
 | `-h`, `--help` | Print learning usage. |
 
 List the available models, then start from the shared visual baseline and save every five episodes. Continue the same model and save a self-contained snapshot at the end of the next session.
@@ -86,7 +95,7 @@ mantis-wgpu learn --mode continue --model depth-lab \
 
 The hall is 448 × 128 × 448 map units, with four fixed textured panels in the training BSP. One cycle covers 216 probe cases at depths from 28 to 128 map units. The host scripts a left or right strafe and the controller receives the pose change achieved by physics. The CPU independently queries center-ray depth, and the hall uses a default readout learning rate of 0.016.
 
-The evaluation BSP has a separate panel shape and texture. `eval` scores 48 fixed probes with a frozen readout. It emits one CSV row per probe to stdout and reports coverage and mean absolute error in map units to stderr. The constant predictor uses the training median depth of 64 map units and is scored on the same successful probes. Compare error alongside coverage.
+The evaluation BSP has a separate panel shape and texture. `eval` scores 48 fixed probes with a frozen readout. Direct commands emit one CSV row per probe to stdout and report summary metrics to stderr.
 
 These commands start a new model named `visor` from the built-in baseline. They save one checkpoint after a full pass through the static hall and then evaluate it there.
 
@@ -103,21 +112,41 @@ Choose `hall-moving` in **5 Learning** or pass `--arena hall-moving` to `learn`.
 
 A full cycle covers 1,080 training probes. The held-out map covers 240 evaluation probes with its own moving panel. The moving-hall CSV adds the `brush_x` column in map units. The learner receives the same grayscale and body-motion inputs in both modes.
 
-This example continues the `visor` model above from `visor@1`. The two saves become `visor@2` and `visor@3`. Evaluate the starting and final revisions on the same moving hall. Evaluate static depth separately to check retention.
+This example continues the `visor` model above from `visor@1`. The two saves become `visor@2` and `visor@3`. Evaluate the starting and final revisions on the same moving hall. Evaluate static depth separately to check retention. `--probe-start 0` starts the moving-hall sequence at its first probe.
 
 ```sh
 mantis-wgpu eval --model visor@1 --arena hall-moving
 mantis-wgpu learn --mode continue --model visor --arena hall-moving \
-  --episodes 1080 --checkpoint-every 540 --learning-rate 0.016
+  --probe-start 0 --episodes 1080 --checkpoint-every 540 --learning-rate 0.016
 mantis-wgpu eval --model visor@3 --arena hall-moving
 mantis-wgpu eval --model visor@3 --arena hall
 ```
 
+### Evaluation metrics and controls
+
+Coverage counts answered probes across the entire suite. The summary reports mean and median absolute depth error on answered probes and MAE in the training target `64 / depth`. It compares the learned depth estimates with a 64-map-unit constant on the same answered probes. Fallback MAE substitutes that constant for abstentions and includes every probe. Read it alongside coverage, the invalid-readout count, and the depth-band breakdown. Depth estimates past the sensor range are marked as invalid readouts.
+
+| Evaluation option | Meaning |
+| --- | --- |
+| `--probe-step UNITS` | Lateral step length from 0.75 through 7.5 map units. The default is 4. |
+| `--control normal\|no-motion\|shuffled` | Use the original paired frames and motion, withhold the motion input while keeping both frames, or replace the previous view with one from a different probe at the same brush pose. The no-motion control exercises the model’s invalid-probe gate. Default `normal`. |
+
+Run the same revision and probe step under both normal and shuffled conditions.
+
+```sh
+mantis-wgpu eval --model visor@3 --arena hall-moving --probe-step 6 --control normal
+mantis-wgpu eval --model visor@3 --arena hall-moving --probe-step 6 --control shuffled
+```
+
 For a learning-rate comparison, clone an exact saved revision into a new model and repeat the same episode and checkpoint schedule with another rate, such as `--learning-rate 0.008`.
+
+To exercise the save, reload, and evaluation path on a machine with Vulkan, run `cargo test --locked -p mantis_lab --test pipeline_cli moving_hall_train_save_and_evaluate -- --ignored`.
 
 ## Direct runs and flags
 
-Running `mantis-wgpu` without arguments launches the GPU baseline directly. The default arena is the calibration room, with 48 ticks, PVS filtering enabled, and online LIF feedback off. Default output goes to `mantis-wgpu-results/` beside the workspace used to build the executable. A relative path passed with `--out` is resolved against the current working directory. The scripted controller defaults to the bundled corridor, CPU rendering, and a 65 × 33 sensor.
+Running `mantis-wgpu` without arguments launches the GPU baseline directly. The default arena is the calibration room, with 48 ticks, PVS filtering enabled, and online LIF feedback off. Default output goes to `mantis-wgpu-results/` under the same base directory used for models. A relative path passed with `--out` is resolved against the current working directory. The scripted controller defaults to the bundled corridor, CPU rendering, and a 65 × 33 sensor.
+
+Set `WGPU_ADAPTER_NAME` to select a Vulkan adapter by a case-insensitive name substring, such as `WGPU_ADAPTER_NAME="RX 580"`. Mantis reports available names if the selection fails and warns when a CPU Vulkan device is selected.
 
 | Option | Meaning |
 | --- | --- |

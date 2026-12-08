@@ -7,7 +7,7 @@ use mantis_world::{
     Action, BspError, InlinePolicy, MapInfo, PointQueries, PreparedScene, Snapshot, TraceError,
     Transition, Vec3, World, WorldConfig, WorldError,
 };
-use std::{error::Error, fmt, path::{Path, PathBuf}, sync::Arc};
+use std::{env, error::Error, fmt, path::{Path, PathBuf}, sync::Arc};
 
 pub use mantis_cpu_renderer::GrayFrame;
 
@@ -20,14 +20,26 @@ pub mod gpu;
 #[cfg(feature = "gpu-stub")]
 pub use mantis_wgpu_renderer as raster;
 
-/// Default results directory beside the workspace used to build the executable.
+/// Runtime base directory for models and results.
+pub fn default_data_parent() -> PathBuf {
+    if let Some(path) = env::var_os("MANTIS_DATA_DIR").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if let Some(checkout) = cwd.ancestors().find(|path| {
+            path.join("Cargo.toml").is_file() && path.join("crates/mantis_lab/Cargo.toml").is_file()
+        }) {
+            return checkout.parent().unwrap_or(checkout).to_path_buf();
+        }
+    }
+    env::current_exe().ok().as_deref().and_then(Path::parent).map_or_else(
+        || PathBuf::from("."), Path::to_path_buf,
+    )
+}
+
+/// Default results directory below the runtime data parent.
 pub fn default_results_dir() -> PathBuf {
-    // This crate lives at <workspace>/crates/mantis_lab.
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .expect("mantis_lab has a workspace parent")
-        .join("mantis-wgpu-results")
+    default_data_parent().join("mantis-wgpu-results")
 }
 
 #[derive(Debug)]

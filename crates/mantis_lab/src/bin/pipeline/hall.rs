@@ -79,6 +79,14 @@ pub(super) enum Motion {
     Moving,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Control {
+    #[default]
+    Normal,
+    NoMotion,
+    Shuffled,
+}
+
 struct Brush {
     x_bounds: [f32; 2],
     faces: Range<usize>,
@@ -155,7 +163,8 @@ impl Hall {
     pub fn scene(&self) -> Result<Scene, Box<dyn Error>> {
         let mut scene = Scene::from_bsp29(self.split.bsp(), None)?;
         if self.motion == Motion::Moving {
-            scene.mark_translating_faces(self.split.brush().faces)?;
+            let brush = self.split.brush();
+            scene.mark_translating_faces(brush.faces, brush.x_bounds)?;
         }
         Ok(scene)
     }
@@ -178,16 +187,29 @@ impl Hall {
     pub fn observe(
         &self, settings: SensorSettings, gpu: &mut LifGpu, episode: u64,
     ) -> Result<Sample, Box<dyn Error>> {
+        self.observe_controlled(settings, gpu, episode, Control::Normal)
+    }
+
+    pub fn observe_controlled(
+        &self, settings: SensorSettings, gpu: &mut LifGpu, episode: u64, control: Control,
+    ) -> Result<Sample, Box<dyn Error>> {
         let (pose, probe) = self.scenario(episode);
         let arena = &pose.arena;
         let brush_x = f32::from(pose.brush_x);
         let observer = arena.observer(settings, |_| 0)?;
         let start = arena.world().spawn(probe.position, 0.0)?;
+        let previous_camera = if control == Control::Shuffled {
+            let other = self.scenario((episode % self.len() + self.len() / 2) % self.len()).1;
+            observer.camera(&arena.world().spawn(other.position, 0.0)?)?
+        } else {
+            observer.camera(&start)?
+        };
         gpu.reset();
-        gpu.exchange_raster_with_brush_x(start.tick(), None, observer.camera(&start)?, brush_x)?;
+        gpu.exchange_raster_with_brush_x(start.tick(), None, previous_camera, brush_x)?;
         let moved = arena.world().step(&start, probe.intent.action())?;
+        let motion = (control != Control::NoMotion).then_some(&moved.motion);
         let prediction = gpu.exchange_raster_with_brush_x(
-            moved.next.tick(), Some(&moved.motion), observer.camera(&moved.next)?, brush_x,
+            moved.next.tick(), motion, observer.camera(&moved.next)?, brush_x,
         )?;
         let reference = match arena.evaluator().center_depth(&moved.next, settings.range)? {
             DepthLabel::Surface { axial_map_units } => axial_map_units,
@@ -218,6 +240,15 @@ mod tests {
 
     fn config() -> WorldConfig {
         WorldConfig { walk_speed: 120.0, ..WorldConfig::default() }
+    }
+
+    #[test]
+    fn moving_hall_rejects_a_face_range_from_a_different_brush() {
+        for split in [Split::Train, Split::HeldOut] {
+            let hall = Hall::prepare(split, Motion::Moving, config()).unwrap();
+            let mut scene = hall.scene().unwrap();
+            assert!(scene.mark_translating_faces(0..6, split.brush().x_bounds).is_err());
+        }
     }
 
     #[test]

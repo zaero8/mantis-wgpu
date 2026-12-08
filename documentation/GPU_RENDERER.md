@@ -1,6 +1,6 @@
-# Project Mantis 0.2.3 GPU renderer
+# Project Mantis 0.2.4 GPU renderer
 
-The Mantis GPU renderer turns a static Quake BSP29 world and an eye pose into a grayscale sensor frame. It runs headless on the same wgpu device and queue as the WGSL LIF controller. The default experiment renders **513 × 257** pixels at a focal length of **512 pixels** and uses **8,192 LIF neurons**. That controller samples a **129 × 65** grid from the resulting image.
+The Mantis GPU renderer turns a Quake BSP29 scene and an eye pose into a grayscale sensor frame. It runs headless on the same wgpu device and queue as the WGSL LIF controller. The default experiment renders **513 × 257** pixels at a focal length of **512 pixels** and uses **8,192 LIF neurons**. That controller samples a **129 × 65** grid from the resulting image.
 
 ## Run it
 
@@ -19,6 +19,8 @@ cargo run --release --locked -p mantis_lab --bin mantis-wgpu
 ```
 
 For a compact GPU input with the same angular sample locations as the default LIF population, pass `--sensor 129x65`. See the [CLI reference](CLI.md) for all flags and defaults.
+
+The renderer uses Vulkan. Set `WGPU_ADAPTER_NAME` to a case-insensitive substring such as `RX 580` to select an adapter explicitly. An unmatched name reports the available adapter names. Mantis warns when the selected adapter is a CPU device.
 
 This command loads a static world from an extracted BSP29 map.
 
@@ -59,11 +61,11 @@ flowchart TD
     Step --> Logs
 ```
 
-The lab takes the eye pose from the committed world snapshot and uploads a camera uniform to the renderer. The controller receives a separate 32-byte observation header with the tick, image dimensions, and achieved forward, up, and sideways displacement plus yaw change. Its other inputs are the current and previous grayscale textures.
+The lab takes the eye pose from the committed world snapshot and uploads a camera uniform to the renderer. The LIF observation buffer starts with the 32-byte sensor header containing the tick, image dimensions, achieved forward, up, and sideways displacement, and yaw change. The host appends two inverse-depth bounds for the WGSL readout. The other sensory inputs are the current and previous grayscale textures.
 
 The raster pass, feature extraction, LIF integration, and intention readout are recorded in order for one queue submission. The two image slots alternate between current and previous. The CPU renderer uses the same controller interface by uploading grayscale pixels into the current slot. On the GPU path the raster pass writes that slot directly.
 
-The host reads a **32-byte result** each tick. It contains the tick-bound intention, inverse-depth readout, and status. The host converts a valid readout to an estimated distance. The CLI copies full image data for its start and final PGM screenshots, outside the timed tick loop. The host validates the returned tick before advancing physics. A readback error ends the run before applying that tick's intention.
+The host reads a **32-byte result** each tick. It contains the tick-bound intention, inverse-depth readout, and status. The host converts a valid readout to an estimated distance. For a valid motion probe with spikes, an out-of-range or nonfinite readout produces an invalid-readout status. The CLI copies full image data for its start and final PGM screenshots, outside the timed tick loop. The host validates the returned tick before advancing physics. A readback error ends the trial before applying that tick's intention.
 
 The LIF API can save device-local checkpoints for sibling trials. A device-local checkpoint stores the latest image, neuron state, and motor phase. Restore it alongside the corresponding CPU world snapshot. A weight update or replacement raster scene invalidates earlier device-local checkpoints.
 
@@ -71,13 +73,13 @@ The LIF API can save device-local checkpoints for sibling trials. A device-local
 
 Learning in the calibration room and the two hall modes uses the same raster and WGSL passes as a regular GPU trial. The CPU supervisor scores depth and sends a normalized residual for a valid probe. The update runs on the shared wgpu queue, and the readout weights stay in VRAM across episodes.
 
-The moving hall designates one panel's world-model faces for scripted translation. It loads the raster scene once and applies the committed offset in frustum culling and vertex projection. The faces retain their baked texture coordinates and remain candidates even when the static PVS changes. The CPU prepares the exact point and body hulls for the same five poses at session startup. Each episode selects one pose for collision, labeling, and both camera observations.
+The moving hall designates one panel's world-model faces for scripted translation and verifies that their X bounds match the collision brush. It loads the raster scene once and applies the committed offset in frustum culling and vertex projection. The faces retain their baked texture coordinates and remain candidates even when the static PVS changes. The CPU prepares the exact point and body hulls for the same five poses at session startup. Each episode selects one pose for collision, labeling, and both camera observations.
 
 At a model save, Mantis copies the readout weights to the host and writes a full or delta `.mck` checkpoint. A resumed session uploads the saved readout and starts a new episode with fresh image history, neuron state, and motor phase. The [CLI reference](CLI.md#learning-sessions) covers model selection, storage, and save intervals.
 
 ## Measured on the RX 580
 
-These are recorded 48-tick calibration-room runs on an AMD Radeon RX 580 with RADV Vulkan. The room has six world faces. The runs averaged one draw and about 8.7 submitted triangles per tick.
+These 48-tick calibration-room measurements come from builds before 0.2.4 on an AMD Radeon RX 580 with RADV Vulkan. The room has six world faces. The runs averaged one draw and about 8.7 submitted triangles per tick.
 
 | Sensor | LIF neurons | Raster + controller exchange | Full loop |
 | --- | ---: | ---: | ---: |
@@ -105,8 +107,8 @@ The implementation spans three entry points. `Scene::from_bsp29` in `crates/mant
 ## Verify the renderer
 
 ```sh
-cargo test --release --workspace
-cargo test --release -p mantis_lab --test raster_vulkan -- --ignored
+cargo test --release --locked --workspace
+cargo test --release --locked -p mantis_lab --test raster_vulkan -- --ignored
 ```
 
 The Vulkan tests compare CPU and GPU calibration images at the same poses, exercise baked-light shading, and check that a 513 × 257 raster frame drives the 8,192-neuron controller. The recorded baseline's start and final PGM frames agreed with the numerical wall reference within one grayscale level per pixel. The trial logs also confirm that the controller stopped at 20 map units without blocked forward movement.

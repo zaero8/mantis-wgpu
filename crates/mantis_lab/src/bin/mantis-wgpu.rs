@@ -9,12 +9,14 @@ use mantis_lab::{
 };
 use mantis_world::{InlinePolicy, MapSpawn, Vec3, WorldConfig};
 use std::{
+    collections::HashSet,
     env,
     error::Error,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    str::FromStr,
     time::{Duration, Instant},
 };
 
@@ -24,6 +26,8 @@ mod checkpoints;
 mod hall;
 #[path = "pipeline/learning.rs"]
 mod learning;
+#[path = "pipeline/interrupt.rs"]
+mod interrupt;
 #[path = "pipeline/menu.rs"]
 mod menu;
 
@@ -33,10 +37,10 @@ const RASTER_CALIBRATION_ROOM: &[u8] = include_bytes!("../../fixtures/calibratio
 const MAX_MAP_BYTES: u64 = 64 * 1024 * 1024;
 const USAGE: &str = "\
 Usage: mantis-wgpu [OPTIONS]
-       mantis-wgpu menu
+       mantis-wgpu menu [--models-dir DIR]
        mantis-wgpu learn --help
        mantis-wgpu eval --model NAME[@REVISION] [--arena hall|hall-moving]
-       mantis-wgpu models [--models-dir DIR]
+       mantis-wgpu models [--models-dir DIR] [--show NAME[@REVISION]]
        mantis-wgpu --version
 
 Commands:
@@ -101,6 +105,41 @@ struct Options {
     pvs: bool,
 }
 
+fn unique_flag(seen: &mut HashSet<OsString>, arg: &OsStr) -> io::Result<()> {
+    let flag = if arg == "--memory-dir" { OsStr::new("--models-dir") } else { arg };
+    if seen.insert(flag.to_owned()) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, format!("repeated option {}", flag.to_string_lossy())))
+    }
+}
+
+fn option_value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> io::Result<OsString> {
+    args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{flag} needs a value")))
+}
+
+fn parse_value<T: FromStr>(value: &OsStr, flag: &str, expected: &str) -> io::Result<T> {
+    value.to_str().and_then(|text| text.parse().ok()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("{flag} requires {expected}"))
+    })
+}
+
+fn parse_ticks(value: &OsStr) -> io::Result<u32> {
+    let ticks = parse_value(value, "--ticks", "a positive integer")?;
+    if ticks == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--ticks must be positive"));
+    }
+    Ok(ticks)
+}
+
+fn spawn_component(value: &OsStr) -> io::Result<f64> {
+    let component: f64 = parse_value(value, "--spawn", "four finite numbers")?;
+    if !component.is_finite() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--spawn requires four finite numbers"));
+    }
+    Ok(component)
+}
+
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, Box<dyn Error>> {
     let mut options = Options {
         map: None, inline: InlinePolicy::Reject, spawn: None, ticks: 48, out: default_results_dir(),
@@ -111,21 +150,21 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
     let mut sensor_selected = false;
     let mut renderer_selected = false;
     let mut population_selected = false;
-    let value = |args: &mut dyn Iterator<Item = OsString>| {
-        args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing option value"))
-    };
+    let mut seen = HashSet::new();
     while let Some(arg) = args.next() {
+        unique_flag(&mut seen, &arg)?;
+        let flag = arg.to_str().unwrap_or_default();
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(None),
             Some("--controller") => {
-                options.controller = match value(&mut args)?.to_str() {
+                options.controller = match option_value(&mut args, flag)?.to_str() {
                     Some("scripted") => ControllerKind::Scripted,
                     Some("lif") => ControllerKind::Lif,
                     _ => return Err("--controller must be scripted or lif".into()),
                 };
             }
             Some("--sensor") => {
-                options.sensor = match value(&mut args)?.to_str() {
+                options.sensor = match option_value(&mut args, flag)?.to_str() {
                     Some("65x33") => SensorResolution::Baseline,
                     Some("129x65") => SensorResolution::Compact,
                     Some("513x257") => SensorResolution::High,
@@ -134,17 +173,17 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
                 sensor_selected = true;
             }
             Some("--renderer") => {
-                options.renderer = match value(&mut args)?.to_str() {
+                options.renderer = match option_value(&mut args, flag)?.to_str() {
                     Some("cpu") => RendererKind::Cpu,
                     Some("gpu") => RendererKind::Gpu,
                     _ => return Err("--renderer must be cpu or gpu".into()),
                 };
                 renderer_selected = true;
             }
-            Some("--palette") => options.palette = Some(value(&mut args)?.into()),
+            Some("--palette") => options.palette = Some(option_value(&mut args, flag)?.into()),
             Some("--no-pvs") => options.pvs = false,
             Some("--neurons") => {
-                options.population = match value(&mut args)?.to_str() {
+                options.population = match option_value(&mut args, flag)?.to_str() {
                     Some("384") => lif::Population::Baseline,
                     Some("768") => lif::Population::Tiles16,
                     Some("1536") => lif::Population::Tiles32,
@@ -156,19 +195,14 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
             }
             Some("--calibration") => options.calibration = true,
             Some("--lif-feedback") => options.feedback = true,
-            Some("--map") => options.map = Some(value(&mut args)?.into()),
+            Some("--map") => options.map = Some(option_value(&mut args, flag)?.into()),
             Some("--world-only") => options.inline = InlinePolicy::WorldOnly,
-            Some("--ticks") => {
-                options.ticks = value(&mut args)?.to_string_lossy().parse()?;
-                if options.ticks == 0 {
-                    return Err("--ticks must be positive".into());
-                }
-            }
-            Some("--out") => options.out = value(&mut args)?.into(),
+            Some("--ticks") => options.ticks = parse_ticks(&option_value(&mut args, flag)?)?,
+            Some("--out") => options.out = option_value(&mut args, flag)?.into(),
             Some("--spawn") => {
                 let mut coordinates = [0.0_f64; 4];
                 for coordinate in &mut coordinates {
-                    *coordinate = value(&mut args)?.to_string_lossy().parse()?;
+                    *coordinate = spawn_component(&option_value(&mut args, flag)?)?;
                 }
                 let [x, y, z, degrees] = coordinates;
                 options.spawn = Some(MapSpawn { position: Vec3::new(x, y, z), yaw: degrees.to_radians() });
@@ -246,12 +280,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("menu") => {
             args.next();
             match args.next() {
-                None => menu::run(),
+                None => menu::run(learning::default_models_dir()),
                 Some(arg) if matches!(arg.to_str(), Some("--help" | "-h")) && args.next().is_none() => {
                     println!("{USAGE}");
                     Ok(())
                 }
-                Some(_) => Err("the menu command takes no options; see mantis-wgpu --help".into()),
+                Some(arg) if arg == "--models-dir" => {
+                    let root = option_value(&mut args, "--models-dir")?.into();
+                    if args.next().is_some() {
+                        return Err("usage: mantis-wgpu menu [--models-dir DIR]".into());
+                    }
+                    menu::run(root)
+                }
+                Some(_) => Err("usage: mantis-wgpu menu [--models-dir DIR]".into()),
             }
         }
         Some("models") => {
@@ -311,7 +352,7 @@ fn run(options: Options) -> Result<(), Box<dyn Error>> {
     }).ok_or("BSP has no usable info_player_start; supply --spawn in EVO Y-up coordinates")?;
     let mut state = arena.world().spawn(spawn.position, spawn.yaw)?;
     let settings = SensorSettings {
-        focal_pixels: options.sensor.focal_pixels(), range: 384.0, background: 0,
+        focal_pixels: options.sensor.focal_pixels(), range: f64::from(lif::DEFAULT_DEPTH_RANGE), background: 0,
     };
     let [width, height] = options.sensor.dimensions();
     println!("Sensor: {width} × {height}, focal length {} pixels", settings.focal_pixels);
@@ -382,6 +423,11 @@ fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let mut raster_draws = 0u64;
     let mut raster_triangles = 0u64;
     let trial_started = Instant::now();
+    let mut reference = if matches!(&controller, Controller::Lif(_)) {
+        evaluator.center_depth(&state, settings.range)?
+    } else {
+        DepthLabel::Miss
+    };
     for _ in 0..options.ticks {
         let input = SensorFrame {
             state_tick: state.tick(), image: &frame, relative_motion: previous_motion.as_ref(),
@@ -404,8 +450,7 @@ fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     backend.exchange(input)?
                 };
                 exchange_time += exchange_started.elapsed();
-                let label = evaluator.center_depth(&state, settings.range)?;
-                let reference = match label {
+                let reference = match reference {
                     DepthLabel::Surface { axial_map_units } => Some(axial_map_units),
                     DepthLabel::Miss => None,
                 };
@@ -429,8 +474,8 @@ fn run(options: Options) -> Result<(), Box<dyn Error>> {
             observer.capture(&transition.next, &mut frame)?;
             render_time += render_started.elapsed();
         }
-        let label = evaluator.center_depth(&transition.next, settings.range)?;
-        let depth = match label {
+        reference = evaluator.center_depth(&transition.next, settings.range)?;
+        let depth = match reference {
             DepthLabel::Surface { axial_map_units } => axial_map_units.to_string(),
             DepthLabel::Miss => String::new(),
         };
@@ -516,7 +561,22 @@ mod tests {
     #[test]
     fn results_default_to_a_workspace_sibling_and_accept_an_override() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-        assert_eq!(options(&[]).out, workspace.with_file_name("mantis-wgpu-results"));
+        let root = env::var_os("MANTIS_DATA_DIR").filter(|path| !path.is_empty())
+            .map(PathBuf::from).unwrap_or_else(|| workspace.parent().unwrap_or(workspace).to_path_buf());
+        assert_eq!(options(&[]).out, root.join("mantis-wgpu-results"));
         assert_eq!(options(&["--out", "my-results"]).out, PathBuf::from("my-results"));
+    }
+
+    #[test]
+    fn invalid_spawn_ticks_and_duplicate_flags_report_the_option() {
+        for (args, flag) in [
+            (&["--spawn", "NaN", "0", "0", "0"][..], "--spawn"),
+            (&["--spawn", "0", "0", "inf", "0"][..], "--spawn"),
+            (&["--ticks", "invalid"][..], "--ticks"),
+            (&["--ticks", "1", "--ticks", "2"][..], "repeated option --ticks"),
+        ] {
+            let result = parse_args(args.iter().copied().map(OsString::from));
+            assert!(matches!(result, Err(error) if error.to_string().contains(flag)));
+        }
     }
 }

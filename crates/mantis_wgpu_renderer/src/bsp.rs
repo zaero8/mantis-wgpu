@@ -285,12 +285,24 @@ impl Scene {
         self.surfaces.len()
     }
 
-    /// Select world-model faces that share a scripted X translation.
-    pub fn mark_translating_faces(&mut self, faces: Range<usize>) -> Result<(), SceneError> {
+    /// Select world-model faces that share a scripted X translation and
+    /// verify their combined X bounds match the collision brush.
+    pub fn mark_translating_faces(&mut self, faces: Range<usize>, bounds: [f32; 2]) -> Result<(), SceneError> {
         if faces.is_empty()
             || self.surfaces.iter().filter(|surface| faces.contains(&surface.face)).count() != faces.len()
         {
             return Err(SceneError::Reference("translating brush faces"));
+        }
+        let mut actual = [f32::INFINITY, f32::NEG_INFINITY];
+        for surface in self.surfaces.iter().filter(|surface| faces.contains(&surface.face)) {
+            for &index in &self.indices[surface.indices.start as usize..surface.indices.end as usize] {
+                let x = self.vertices[index as usize][0];
+                actual[0] = actual[0].min(x);
+                actual[1] = actual[1].max(x);
+            }
+        }
+        if actual != bounds {
+            return Err(SceneError::Reference("translating brush X bounds"));
         }
         for surface in &mut self.surfaces {
             surface.translating = faces.contains(&surface.face);

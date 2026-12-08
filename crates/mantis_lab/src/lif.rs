@@ -7,7 +7,18 @@ pub const BODY_CHANNELS: usize = 6;
 pub const NEURONS: usize = MOTION_FEATURES * BODY_CHANNELS;
 pub const WEIGHT_COUNT: usize = NEURONS + 1;
 pub const REFERENCE_DEPTH: f32 = 64.0;
+pub const DEFAULT_DEPTH_RANGE: f32 = 384.0;
+pub(crate) const MAX_INVERSE_DEPTH: f32 = 1.0e8;
 pub const LEARNING_RATE: f32 = 0.08;
+
+pub fn valid_learning_rate(rate: f32) -> bool {
+    rate.is_finite() && rate > 0.0 && rate < 2.0
+}
+
+pub(crate) fn bounded_depth(inverse_depth: f32, range: f32) -> Option<f32> {
+    (inverse_depth >= REFERENCE_DEPTH / range && inverse_depth <= MAX_INVERSE_DEPTH)
+        .then(|| (REFERENCE_DEPTH / inverse_depth).min(range))
+}
 const LEAK: f32 = 0.659_240_6;
 const TRACE_LEAK: f32 = 0.70;
 const CURRENT_GAIN: f32 = 5.0;
@@ -123,8 +134,7 @@ pub struct Readout {
 
 impl Readout {
     pub fn depth(self) -> Option<f32> {
-        let depth = REFERENCE_DEPTH / self.raw_inverse_depth;
-        (depth.is_finite() && depth > 0.0).then_some(depth)
+        bounded_depth(self.raw_inverse_depth, DEFAULT_DEPTH_RANGE)
     }
 }
 
@@ -222,6 +232,7 @@ fn motion_features(prev: &[u8], curr: &[u8], grid: MotionGrid, tiles: &[[u32; 4]
     for &tile in tiles {
         let [x0, y0, columns, rows] = tile.map(|component| component as usize);
         let count = columns * rows;
+        // Preserve the legacy literal for the original 144-sample detector.
         let contrast_floor = if count == 144 { 2.88 } else { 0.02 * count as f32 };
         for offset in OFFSETS {
             let mut direction = 0.0;
@@ -459,6 +470,16 @@ fn cell(x: i32, y: i32, seed: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readout_rejects_depth_beyond_the_sensor_and_nonfinite_values() {
+        assert_eq!(bounded_depth(1.0, DEFAULT_DEPTH_RANGE), Some(64.0));
+        assert!(bounded_depth(REFERENCE_DEPTH / DEFAULT_DEPTH_RANGE, DEFAULT_DEPTH_RANGE).is_some());
+        for inverse in [0.001, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN, -1.0] {
+            assert_eq!(bounded_depth(inverse, DEFAULT_DEPTH_RANGE), None);
+        }
+        assert_eq!(bounded_depth(0.5, 96.0), None);
+    }
 
     #[test]
     fn stationary_frame_has_no_spikes_and_lateral_motion_drives_the_bank() {

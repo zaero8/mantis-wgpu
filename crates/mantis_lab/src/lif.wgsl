@@ -65,6 +65,7 @@ fn sense(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // Scale the contrast floor by the number of pooled receptor pairs.
         let count = tile.z * tile.w;
+        // Keep the original 144-sample detector's literal in sync with Rust.
         let contrast_floor = select(0.02 * f32(count), 2.88, count == 144u);
         let score = clamp(direction / (contrast_floor + 0.25 * energy), -1.0, 1.0);
         features[2u * i] = max(score, 0.0);
@@ -156,7 +157,7 @@ fn decide(@builtin(local_invocation_index) lane: u32) {
         status = 1u;
     } else if spikes == 0.0 {
         status = 4u;
-    } else if inverse_depth > 0.0 && inverse_depth <= 1.0e8 {
+    } else if inverse_depth >= bitcast<f32>(observation[8]) && inverse_depth <= bitcast<f32>(observation[9]) {
         status = 2u;
     } else {
         status = 3u;
