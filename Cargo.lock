@@ -304,11 +304,11 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mantis_cpu_renderer"
-version = "0.2.4"
+version = "0.2.6"
 
 [[package]]
 name = "mantis_lab"
-version = "0.2.4"
+version = "0.2.6"
 dependencies = [
  "libc",
  "mantis_cpu_renderer",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "mantis_wgpu_renderer"
-version = "0.2.4"
+version = "0.2.6"
 dependencies = [
  "mantis_cpu_renderer",
  "wgpu",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "mantis_world"
-version = "0.2.4"
+version = "0.2.6"
 
 [[package]]
 name = "naga"

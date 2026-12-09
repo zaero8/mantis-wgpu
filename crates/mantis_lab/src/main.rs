@@ -13,7 +13,10 @@ fn save_frame(directory: &Path, name: &str, frame: &GrayFrame) -> std::io::Resul
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    let output = args.next().unwrap_or_else(|| default_results_dir().into_os_string());
+    let output = match args.next() {
+        Some(path) => path,
+        None => default_results_dir()?.into_os_string(),
+    };
     if args.next().is_some() {
         return Err("usage: mantis_lab [output-directory]".into());
     }

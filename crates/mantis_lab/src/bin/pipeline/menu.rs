@@ -35,7 +35,8 @@ pub(super) fn run(models_dir: PathBuf) -> Result<(), Box<dyn Error>> {
         };
         let result = match selection {
             Selection::Trial { name, mut options } => (|| {
-                options.out = fresh_output(&options.out, name)?;
+                options.out = super::fresh_output(&options.out, name)?;
+                options.reserve_output = false;
                 println!("Output directory {}", options.out.display());
                 super::run(options)
             })(),
@@ -43,9 +44,10 @@ pub(super) fn run(models_dir: PathBuf) -> Result<(), Box<dyn Error>> {
                 learning_batch_end(&mut input.lock(), &mut output.lock())
             }),
             Selection::Evaluate(args) => (|| {
-                let directory = fresh_output(&super::default_results_dir(), "evaluation")?;
+                let directory = super::fresh_output(&super::default_results_dir()?, "evaluation")?;
                 let path = directory.join("evaluation.csv");
                 learning::evaluate_to(args.into_iter(), io::BufWriter::new(fs::File::create(&path)?))?;
+                fs::File::create_new(directory.join("complete"))?;
                 println!("Evaluation CSV saved to {}", path.display());
                 Ok(())
             })(),
@@ -134,7 +136,7 @@ fn learning_args(
     input: &mut impl BufRead, output: &mut impl Write, models_dir: &Path,
 ) -> io::Result<Vec<OsString>> {
     writeln!(output, "1. Choose the starting model. Type :back to return to the menu.")?;
-    let mode = choose(input, output, "Start from", &["clone", "continue"])?;
+    let mode = choose(input, output, "Start from", &["clone", "continue", "resume"])?;
     let mut args = os_args(&["--mode", &mode, "--models-dir"]);
     args.push(models_dir.as_os_str().to_owned());
     let models = learning::model_catalog(models_dir)?;
@@ -157,23 +159,30 @@ fn learning_args(
     };
 
     writeln!(output, "2. Configure training and checkpoints.")?;
-    let arena = choose(input, output, "Arena", &["calibration", "hall", "hall-moving"])?;
-    let format = choose(input, output, "Checkpoint format", &["full", "delta"])?;
-    let default_rate = if arena == "calibration" { super::lif::LEARNING_RATE } else { learning::HALL_LEARNING_RATE };
-    let rate = loop {
-        let value = input_line(input, output, "Learning rate", &default_rate.to_string())?;
-        if value.parse::<f32>().is_ok_and(super::lif::valid_learning_rate) {
-            break value;
-        }
-        writeln!(output, "Enter a finite learning rate strictly between 0 and 2.")?;
+    let arena = if mode == "resume" {
+        None
+    } else {
+        Some(choose(input, output, "Arena", &["calibration", "hall", "hall-moving"])?)
     };
+    let format = choose(input, output, "Checkpoint format", &["full", "delta"])?;
+    if let Some(arena) = arena {
+        let default_rate = if arena == "calibration" { super::lif::LEARNING_RATE } else { learning::HALL_LEARNING_RATE };
+        let rate = loop {
+            let value = input_line(input, output, "Learning rate", &default_rate.to_string())?;
+            if value.parse::<f32>().is_ok_and(super::lif::valid_learning_rate) {
+                break value;
+            }
+            writeln!(output, "Enter a finite learning rate strictly between 0 and 2.")?;
+        };
+        args.extend(os_args(&["--arena", &arena, "--learning-rate", &rate]));
+    }
     loop {
         let episodes = input_line(input, output, "Episodes before the next prompt", "10")?;
         let autosave = input_line(input, output, "Autosave every N episodes (0 disables)", "10")?;
         if learning::episode_count(OsStr::new(&episodes)).is_ok() && learning::checkpoint_interval(OsStr::new(&autosave)).is_ok() {
             args.extend(os_args(&[
-                "--model", &model, "--arena", &arena, "--checkpoint", &format,
-                "--learning-rate", &rate, "--episodes", &episodes, "--checkpoint-every", &autosave,
+                "--model", &model, "--checkpoint", &format,
+                "--episodes", &episodes, "--checkpoint-every", &autosave,
             ]));
             return Ok(args);
         }
@@ -187,7 +196,16 @@ fn evaluation_args(
     let models = learning::model_catalog(models_dir)?;
     let model = choose_model(input, output, &models, ModelAction::Evaluate)?;
     let arena = choose(input, output, "Arena", &["hall", "hall-moving"])?;
-    let mut args = os_args(&["--model", &model, "--arena", &arena, "--models-dir"]);
+    let step = loop {
+        let value = input_line(input, output, "Lateral probe step", "4")?;
+        if value.parse::<f64>().is_ok_and(|step| (0.75..=7.5).contains(&step)) {
+            break value;
+        }
+        writeln!(output, "Enter a step from 0.75 through 7.5 map units.")?;
+    };
+    let control = choose(input, output, "Control", &["normal", "no-motion", "shuffled", "reversed-motion"])?;
+    let mut args = os_args(&["--model", &model, "--arena", &arena, "--probe-step", &step,
+        "--control", &control, "--models-dir"]);
     args.push(models_dir.as_os_str().to_owned());
     Ok(args)
 }
@@ -361,19 +379,6 @@ fn prompt(input: &mut impl BufRead, output: &mut impl Write, label: &str, defaul
 
 fn os_args(values: &[&str]) -> Vec<OsString> {
     values.iter().copied().map(OsString::from).collect()
-}
-
-fn fresh_output(root: &Path, name: &str) -> io::Result<PathBuf> {
-    fs::create_dir_all(root)?;
-    for index in 1..=u32::MAX {
-        let path = root.join(format!("{name}-{index:03}"));
-        match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "all numbered run directories are in use"))
 }
 
 #[cfg(test)]

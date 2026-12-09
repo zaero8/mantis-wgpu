@@ -7,12 +7,19 @@ use mantis_world::{
     Action, BspError, InlinePolicy, MapInfo, PointQueries, PreparedScene, Snapshot, TraceError,
     Transition, Vec3, World, WorldConfig, WorldError,
 };
-use std::{env, error::Error, fmt, path::{Path, PathBuf}, sync::Arc};
+use std::{env, error::Error, fmt, io, path::{Path, PathBuf}, sync::Arc};
 
 pub use mantis_cpu_renderer::GrayFrame;
 
 pub mod controller;
 pub mod lif;
+#[cfg(feature = "gpu-stub")]
+pub mod model_store;
+#[cfg(feature = "gpu-stub")]
+pub mod evaluation;
+#[cfg(feature = "gpu-stub")]
+#[doc(hidden)]
+pub mod hall;
 #[cfg(feature = "gpu-stub")]
 pub mod lif_gpu;
 #[cfg(feature = "gpu-stub")]
@@ -20,26 +27,20 @@ pub mod gpu;
 #[cfg(feature = "gpu-stub")]
 pub use mantis_wgpu_renderer as raster;
 
-/// Runtime base directory for models and results.
-pub fn default_data_parent() -> PathBuf {
+/// Runtime root for models and results.
+pub fn default_data_parent() -> io::Result<PathBuf> {
     if let Some(path) = env::var_os("MANTIS_DATA_DIR").filter(|path| !path.is_empty()) {
-        return PathBuf::from(path);
+        return Ok(PathBuf::from(path));
     }
-    if let Ok(cwd) = env::current_dir() {
-        if let Some(checkout) = cwd.ancestors().find(|path| {
-            path.join("Cargo.toml").is_file() && path.join("crates/mantis_lab/Cargo.toml").is_file()
-        }) {
-            return checkout.parent().unwrap_or(checkout).to_path_buf();
-        }
-    }
-    env::current_exe().ok().as_deref().and_then(Path::parent).map_or_else(
-        || PathBuf::from("."), Path::to_path_buf,
-    )
+    let executable = env::current_exe()?;
+    executable.parent().map(|parent| parent.join("mantis-data")).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "could not determine the executable directory")
+    })
 }
 
-/// Default results directory below the runtime data parent.
-pub fn default_results_dir() -> PathBuf {
-    default_data_parent().join("mantis-wgpu-results")
+/// Default results directory below the runtime root.
+pub fn default_results_dir() -> io::Result<PathBuf> {
+    Ok(default_data_parent()?.join("results"))
 }
 
 #[derive(Debug)]

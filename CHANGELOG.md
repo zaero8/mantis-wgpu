@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.6
+
+- Put models and results under `mantis-data/` beside the executable by default. Keep explicit directory overrides for existing workflows.
+- Add revision browsing and full checkpoint export. Inspection and evaluation fit an unpinned baseline in memory. Cloning pins the baseline as a separate checkpoint.
+- Write format 3 training checkpoints with a checksum, effective arena and learning rate, and the next hall probe. Add exact resume to the CLI and terminal menu. Keep reading format 1 and 2 checkpoints.
+- Let ordinary LIF trials load a saved revision. Record its identity and fingerprint, isolate default trial outputs, and mark completed runs.
+- Expose typed hall evaluation in the library. Add the reversed-motion control and let the terminal menu choose the evaluation step and control.
+- Add workflow checks for executable-relative startup, resume, a pinned trial, and portable export.
+
+See the [0.2.6 release notes](documentation/RELEASE_0.2.6.md) for upgrade instructions, checkpoint compatibility, and verification status.
+
 ## 0.2.4
 
 - Expanded hall evaluation with median absolute error, inverse-depth MAE, coverage, and fallback MAE across all probes. Added depth bands, configurable lateral steps, and no-motion and shuffled-frame controls.

@@ -1,4 +1,4 @@
-# Project Mantis 0.2.4 GPU renderer
+# Project Mantis 0.2.6 GPU renderer
 
 The Mantis GPU renderer turns a Quake BSP29 scene and an eye pose into a grayscale sensor frame. It runs headless on the same wgpu device and queue as the WGSL LIF controller. The default experiment renders **513 × 257** pixels at a focal length of **512 pixels** and uses **8,192 LIF neurons**. That controller samples a **129 × 65** grid from the resulting image.
 
@@ -10,7 +10,7 @@ From the workspace root, open the terminal menu.
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 ```
 
-Select **Run GPU baseline** for the 48-tick calibration room or **Run CPU reference** to compare the same experiment with the CPU ray renderer. The menu creates numbered output directories in the workspace's sibling `mantis-wgpu-results/`. The custom run lets you change the sensor, population, and map.
+Select **Run GPU baseline** for the 48-tick calibration room or **Run CPU reference** to compare the same experiment with the CPU ray renderer. The menu creates numbered output directories in `mantis-data/results/` beside the executable. The custom run lets you change the sensor, population, and map.
 
 The same GPU baseline is available as a direct command.
 

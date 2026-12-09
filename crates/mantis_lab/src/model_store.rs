@@ -8,17 +8,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// Both versions store the 513x257, 8192-neuron depth readout.
+// All versions store the 513x257, 8192-neuron depth readout.
 const MAGIC_V1: &[u8; 8] = b"MANTIS\0\x01";
 const MAGIC_V2: &[u8; 8] = b"MANTIS\0\x02";
+const MAGIC_V3: &[u8; 8] = b"MANTIS\0\x03";
 const MAX_RECIPE_BYTES: usize = 4096;
-pub(super) const BASELINE: &str = "baseline";
+pub const BASELINE: &str = "baseline";
 const MAX_NAME: usize = 48;
 const MAX_DELTA_DEPTH: u8 = 8;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Encoding {
+pub enum Encoding {
     Full,
     Delta,
 }
@@ -42,7 +43,7 @@ impl FromStr for Encoding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Id {
+pub struct Id {
     pub name: String,
     pub revision: u64,
 }
@@ -54,26 +55,86 @@ impl fmt::Display for Id {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Progress {
+pub struct Progress {
     pub episodes: u64,
     pub updates: u64,
 }
 
-pub(super) struct Checkpoint {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainingArena {
+    Calibration,
+    Hall,
+    MovingHall,
+}
+
+impl fmt::Display for TrainingArena {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Calibration => "calibration",
+            Self::Hall => "hall",
+            Self::MovingHall => "hall-moving",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResumeState {
+    pub arena: TrainingArena,
+    pub learning_rate: f32,
+    pub next_probe: Option<u64>,
+}
+
+impl ResumeState {
+    fn encode(self, bytes: &mut Vec<u8>) -> io::Result<()> {
+        if !crate::lif::valid_learning_rate(self.learning_rate) {
+            return Err(invalid("invalid checkpoint learning rate"));
+        }
+        let (tag, cursor) = match (self.arena, self.next_probe) {
+            (TrainingArena::Calibration, None) => (0, 0),
+            (TrainingArena::Hall, Some(cursor)) => (1, cursor),
+            (TrainingArena::MovingHall, Some(cursor)) => (2, cursor),
+            _ => return Err(invalid("invalid checkpoint arena cursor")),
+        };
+        bytes.push(tag);
+        bytes.extend(self.learning_rate.to_le_bytes());
+        bytes.extend(cursor.to_le_bytes());
+        Ok(())
+    }
+
+    fn decode(data: &mut &[u8]) -> io::Result<Self> {
+        let tag = word::<1>(data)?[0];
+        let learning_rate = f32::from_le_bytes(word(data)?);
+        if !crate::lif::valid_learning_rate(learning_rate) {
+            return Err(invalid("invalid checkpoint learning rate"));
+        }
+        let cursor = u64::from_le_bytes(word(data)?);
+        let (arena, next_probe) = match tag {
+            0 if cursor == 0 => (TrainingArena::Calibration, None),
+            1 => (TrainingArena::Hall, Some(cursor)),
+            2 => (TrainingArena::MovingHall, Some(cursor)),
+            _ => return Err(invalid("invalid checkpoint arena cursor")),
+        };
+        Ok(Self { arena, learning_rate, next_probe })
+    }
+}
+
+pub struct Checkpoint {
     pub id: Id,
     pub progress: Progress,
+    pub parent: Option<Id>,
     pub weights: Vec<f32>,
     pub encoding: Encoding,
     pub recipe: Option<String>,
+    pub resume: Option<ResumeState>,
     delta_depth: u8,
 }
 
-pub(super) struct Store {
+pub struct Store {
     root: PathBuf,
     weight_count: usize,
 }
 
-pub(super) struct ModelLock {
+pub struct ModelLock {
     #[cfg(unix)]
     _file: File,
     #[cfg(not(unix))]
@@ -118,14 +179,14 @@ impl Store {
         }
     }
 
-    pub fn latest(&self, name: &str) -> io::Result<Option<Id>> {
+    pub fn revisions(&self, name: &str) -> io::Result<Vec<Id>> {
         validate_name(name)?;
         let entries = match fs::read_dir(self.root.join(name)) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let mut latest = 0;
+        let mut revisions = Vec::new();
         for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
@@ -137,11 +198,29 @@ impl Store {
             };
             if number.len() == 20 && number.bytes().all(|byte| byte.is_ascii_digit()) {
                 if let Ok(revision) = number.parse::<u64>() {
-                    latest = latest.max(revision);
+                    if revision != 0 {
+                        revisions.push(Id { name: name.to_owned(), revision });
+                    }
                 }
             }
         }
-        Ok((latest > 0).then(|| Id { name: name.to_owned(), revision: latest }))
+        revisions.sort_unstable_by_key(|id| id.revision);
+        Ok(revisions)
+    }
+
+    pub fn latest(&self, name: &str) -> io::Result<Option<Id>> {
+        Ok(self.revisions(name)?.pop())
+    }
+
+    pub fn generated_baseline(&self, weights: Vec<f32>, recipe: &str) -> io::Result<Checkpoint> {
+        if weights.len() != self.weight_count || weights.iter().any(|weight| !weight.is_finite()) {
+            return Err(invalid("invalid baseline weights"));
+        }
+        Ok(Checkpoint {
+            id: Id { name: BASELINE.to_owned(), revision: 1 },
+            progress: Progress::default(), parent: None, weights, encoding: Encoding::Full,
+            recipe: Some(recipe.to_owned()), resume: None, delta_depth: 0,
+        })
     }
 
     pub fn model_heads(&self) -> io::Result<Vec<Id>> {
@@ -185,8 +264,17 @@ impl Store {
         }
         let mut data = bytes.as_slice();
         let version = word::<8>(&mut data)?;
-        if &version != MAGIC_V1 && &version != MAGIC_V2 {
+        if &version != MAGIC_V1 && &version != MAGIC_V2 && &version != MAGIC_V3 {
             return Err(invalid("unsupported checkpoint version"));
+        }
+        if &version == MAGIC_V3 {
+            let end = bytes.len().checked_sub(8).filter(|end| *end >= 8)
+                .ok_or_else(|| invalid("truncated checkpoint checksum"))?;
+            let expected = u64::from_le_bytes(bytes[end..].try_into().expect("eight-byte checksum"));
+            if expected != fingerprint(bytes[..end].iter().copied()) {
+                return Err(invalid("checkpoint checksum does not match"));
+            }
+            data = &bytes[8..end];
         }
         let encoding = word::<1>(&mut data)?[0];
         let progress = Progress {
@@ -202,7 +290,7 @@ impl Store {
         } else if !name.is_empty() {
             return Err(invalid("invalid checkpoint parent revision"));
         }
-        let (recipe, fingerprint) = if &version == MAGIC_V2 {
+        let (recipe, fingerprint) = if &version != MAGIC_V1 {
             let fingerprint = u64::from_le_bytes(word(&mut payload)?);
             let length = usize::from(u16::from_le_bytes(word(&mut payload)?));
             if length > MAX_RECIPE_BYTES {
@@ -216,6 +304,7 @@ impl Store {
         } else {
             (None, None)
         };
+        let resume = if &version == MAGIC_V3 { Some(ResumeState::decode(&mut payload)?) } else { None };
         let (weights, encoding, delta_depth) = match encoding {
             b'F' if payload.len() == 4 * self.weight_count => {
                 let weights = payload.chunks_exact(4).map(|bytes| {
@@ -245,12 +334,35 @@ impl Store {
         if fingerprint.is_some_and(|expected| expected != weights_fingerprint(&weights)) {
             return Err(invalid("checkpoint weight fingerprint does not match"));
         }
-        Ok(Checkpoint { id: id.clone(), progress, weights, encoding, recipe, delta_depth })
+        let parent = (revision != 0).then(|| Id { name: name.to_owned(), revision });
+        Ok(Checkpoint { id: id.clone(), progress, parent, weights, encoding, recipe, resume, delta_depth })
     }
 
     pub fn save(
         &self, id: Id, progress: Progress, weights: Vec<f32>,
         parent: Option<&Checkpoint>, preferred: Encoding, recipe: Option<&str>,
+    ) -> io::Result<(Checkpoint, Encoding)> {
+        self.save_inner(id, progress, weights, parent, preferred, recipe, None, None)
+    }
+
+    pub fn save_training(
+        &self, id: Id, progress: Progress, weights: Vec<f32>,
+        parent: &Checkpoint, preferred: Encoding, recipe: &str, resume: ResumeState,
+    ) -> io::Result<(Checkpoint, Encoding)> {
+        self.save_inner(id, progress, weights, Some(parent), preferred, Some(recipe), Some(resume), None)
+    }
+
+    /// Write a self-contained snapshot to this store with the original revision and provenance.
+    pub fn export_full(&self, checkpoint: Checkpoint) -> io::Result<Checkpoint> {
+        let Checkpoint { id, progress, parent, weights, recipe, resume, .. } = checkpoint;
+        self.save_inner(id, progress, weights, None, Encoding::Full, recipe.as_deref(), resume, parent.as_ref())
+            .map(|(checkpoint, _)| checkpoint)
+    }
+
+    fn save_inner(
+        &self, id: Id, progress: Progress, weights: Vec<f32>,
+        parent: Option<&Checkpoint>, preferred: Encoding, recipe: Option<&str>, resume: Option<ResumeState>,
+        lineage: Option<&Id>,
     ) -> io::Result<(Checkpoint, Encoding)> {
         validate_name(&id.name)?;
         if weights.len() != self.weight_count || weights.iter().any(|weight| !weight.is_finite()) {
@@ -267,11 +379,16 @@ impl Store {
             return Err(invalid("checkpoint recipe exceeds its size limit"));
         }
         let mut bytes = Vec::with_capacity(weights.len() * 4 + 128 + recipe.map_or(0, str::len));
-        bytes.extend_from_slice(if recipe.is_some() { MAGIC_V2 } else { MAGIC_V1 });
+        bytes.extend_from_slice(match (resume, recipe) {
+            (Some(_), _) => MAGIC_V3,
+            (None, Some(_)) => MAGIC_V2,
+            (None, None) => MAGIC_V1,
+        });
         bytes.push(marker);
         bytes.extend_from_slice(&progress.episodes.to_le_bytes());
         bytes.extend_from_slice(&progress.updates.to_le_bytes());
-        let (revision, name) = parent.map_or((0, ""), |parent| (parent.id.revision, parent.id.name.as_str()));
+        let parent_id = parent.map(|checkpoint| &checkpoint.id).or(lineage);
+        let (revision, name) = parent_id.map_or((0, ""), |parent| (parent.revision, parent.name.as_str()));
         bytes.extend_from_slice(&revision.to_le_bytes());
         bytes.push(name.len() as u8);
         bytes.extend_from_slice(name.as_bytes());
@@ -280,9 +397,16 @@ impl Store {
             bytes.extend_from_slice(&(recipe.len() as u16).to_le_bytes());
             bytes.extend_from_slice(recipe.as_bytes());
         }
+        if let Some(resume) = resume {
+            resume.encode(&mut bytes)?;
+        }
         match delta {
             Some(delta) => bytes.extend(delta),
             None => bytes.extend(weights.iter().flat_map(|weight| weight.to_le_bytes())),
+        }
+        if resume.is_some() {
+            let checksum = fingerprint(bytes.iter().copied());
+            bytes.extend_from_slice(&checksum.to_le_bytes());
         }
         let sync_error = publish(&self.root.join(&id.name), &file_name(id.revision), &bytes).map_err(|error| {
             io::Error::new(error.kind(), format!("publish checkpoint {id}: {error}"))
@@ -290,18 +414,22 @@ impl Store {
         if let Some(error) = sync_error {
             eprintln!("Checkpoint {id} was published, but its directory could not be synced: {error}");
         }
-        Ok((Checkpoint { id, progress, weights, encoding, recipe: recipe.map(str::to_owned), delta_depth }, encoding))
+        Ok((Checkpoint { id, progress, parent: parent_id.cloned(), weights, encoding, recipe: recipe.map(str::to_owned), resume, delta_depth }, encoding))
     }
 }
 
-pub(super) fn weights_fingerprint(weights: &[f32]) -> u64 {
+pub fn weights_fingerprint(weights: &[f32]) -> u64 {
     // FNV-1a over the little-endian IEEE 754 bytes.
-    weights.iter().flat_map(|value| value.to_le_bytes()).fold(0xcbf29ce484222325, |hash, byte| {
+    fingerprint(weights.iter().flat_map(|value| value.to_le_bytes()))
+}
+
+fn fingerprint(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf29ce484222325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
 }
 
-pub(super) fn validate_name(name: &str) -> io::Result<()> {
+pub fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() > MAX_NAME
         || !name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
     {
@@ -507,6 +635,49 @@ mod tests {
         bytes[last_weight..].copy_from_slice(&3.0_f32.to_le_bytes());
         fs::write(path, bytes).unwrap();
         assert!(matches!(store.load(&revision), Err(error) if error.to_string().contains("fingerprint")));
+    }
+
+    #[test]
+    fn version_three_saves_resume_settings_and_checks_header_integrity() {
+        let dir = TestDirectory::new();
+        let store = Store::new(dir.0.clone(), 8);
+        let baseline = store.generated_baseline(vec![1.0; 8], "baseline").unwrap();
+        store.save(baseline.id.clone(), baseline.progress, baseline.weights.clone(), None, Encoding::Full, None).unwrap();
+        let revision = id("visor", 1);
+        let resume = ResumeState { arena: TrainingArena::Hall, learning_rate: 0.008, next_probe: Some(110) };
+        store.save_training(revision.clone(), Progress { episodes: 10, updates: 10 },
+            vec![1.0; 8], &baseline, Encoding::Delta, "hall", resume).unwrap();
+        let loaded = store.load(&revision).unwrap();
+        assert_eq!(loaded.resume, Some(resume));
+        assert_eq!(loaded.encoding, Encoding::Delta);
+        let path = dir.0.join("visor").join(file_name(1));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[9] ^= 1;
+        fs::write(path, bytes).unwrap();
+        assert!(matches!(store.load(&revision), Err(error) if error.to_string().contains("checksum")));
+    }
+
+    #[test]
+    fn exporting_a_delta_preserves_lineage_without_needing_the_parent() {
+        let source = TestDirectory::new();
+        let destination = TestDirectory::new();
+        let store = Store::new(source.0.clone(), 8);
+        let target = Store::new(destination.0.clone(), 8);
+        let baseline = store.generated_baseline(vec![1.0; 8], "baseline").unwrap();
+        let (baseline, _) = store.save(baseline.id, baseline.progress, baseline.weights,
+            None, Encoding::Full, Some("baseline")).unwrap();
+        let revision = id("visor", 1);
+        let resume = ResumeState { arena: TrainingArena::Hall, learning_rate: 0.008, next_probe: Some(110) };
+        let (_, encoding) = store.save_training(revision.clone(), Progress::default(),
+            vec![1.0; 8], &baseline, Encoding::Delta, "hall", resume).unwrap();
+        assert_eq!(encoding, Encoding::Delta);
+        target.export_full(store.load(&revision).unwrap()).unwrap();
+        let copy = target.load(&revision).unwrap();
+        assert_eq!(copy.encoding, Encoding::Full);
+        assert_eq!(copy.parent, Some(baseline.id));
+        assert_eq!(copy.resume, Some(resume));
+        assert_eq!(copy.weights, vec![1.0; 8]);
+        assert!(target.latest(BASELINE).unwrap().is_none());
     }
 
     #[test]

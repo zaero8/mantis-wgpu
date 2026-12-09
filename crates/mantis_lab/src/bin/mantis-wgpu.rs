@@ -5,7 +5,7 @@ use mantis_lab::{
     lif,
     lif_gpu::LifGpu,
     raster::{Scene, Shading},
-    default_results_dir, Arena, DepthLabel, GrayFrame, SensorSettings,
+    default_data_parent, default_results_dir, Arena, DepthLabel, GrayFrame, SensorSettings,
 };
 use mantis_world::{InlinePolicy, MapSpawn, Vec3, WorldConfig};
 use std::{
@@ -20,10 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "pipeline/checkpoints.rs"]
-mod checkpoints;
-#[path = "pipeline/hall.rs"]
-mod hall;
+use mantis_lab::model_store as checkpoints;
+
 #[path = "pipeline/learning.rs"]
 mod learning;
 #[path = "pipeline/interrupt.rs"]
@@ -63,10 +61,12 @@ Options:
     --neurons 384|768|1536|8192|128k
                                Select a LIF population (128k = 129024).
     --lif-feedback             Learn from CPU labels in the LIF calibration room.
+    --model NAME[@REVISION]    Use a saved or built-in LIF checkpoint for this trial.
+    --models-dir DIR           Override the model root for --model.
     --palette PATH             Use a 768-byte Quake RGB palette (GPU renderer).
     --no-pvs                   Skip BSP visibility filtering (GPU renderer).
     --ticks N                  Run N fixed ticks (default: 48).
-    --out DIR                  Override the default sibling mantis-wgpu-results directory.
+    --out DIR                  Override the default mantis-data/results directory.
 
 Default run: GPU rasterization, 513x257 sensor, 8192 LIF neurons, 48 ticks in the calibration room.
 The scripted controller defaults to CPU rendering at 65x33 in the bundled corridor.
@@ -95,6 +95,9 @@ struct Options {
     spawn: Option<MapSpawn>,
     ticks: u32,
     out: PathBuf,
+    reserve_output: bool,
+    model: Option<String>,
+    models_dir: Option<PathBuf>,
     controller: ControllerKind,
     calibration: bool,
     feedback: bool,
@@ -142,11 +145,13 @@ fn spawn_component(value: &OsStr) -> io::Result<f64> {
 
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, Box<dyn Error>> {
     let mut options = Options {
-        map: None, inline: InlinePolicy::Reject, spawn: None, ticks: 48, out: default_results_dir(),
+        map: None, inline: InlinePolicy::Reject, spawn: None, ticks: 48, out: PathBuf::new(),
+        reserve_output: true, model: None, models_dir: None,
         controller: ControllerKind::Lif, calibration: false, feedback: false,
         sensor: SensorResolution::High, population: lif::Population::Tiles128,
         renderer: RendererKind::Gpu, palette: None, pvs: true,
     };
+    let mut out = None;
     let mut sensor_selected = false;
     let mut renderer_selected = false;
     let mut population_selected = false;
@@ -198,7 +203,12 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
             Some("--map") => options.map = Some(option_value(&mut args, flag)?.into()),
             Some("--world-only") => options.inline = InlinePolicy::WorldOnly,
             Some("--ticks") => options.ticks = parse_ticks(&option_value(&mut args, flag)?)?,
-            Some("--out") => options.out = option_value(&mut args, flag)?.into(),
+            Some("--out") => out = Some(PathBuf::from(option_value(&mut args, flag)?)),
+            Some("--model") => {
+                options.model = Some(option_value(&mut args, flag)?.into_string()
+                    .map_err(|_| "--model needs a UTF-8 checkpoint name")?);
+            }
+            Some("--models-dir") => options.models_dir = Some(option_value(&mut args, flag)?.into()),
             Some("--spawn") => {
                 let mut coordinates = [0.0_f64; 4];
                 for coordinate in &mut coordinates {
@@ -239,6 +249,20 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
     if !options.population.supports(options.sensor) {
         return Err("--neurons 128k needs --sensor 513x257".into());
     }
+    if options.model.is_some()
+        && (options.controller != ControllerKind::Lif
+            || options.sensor != SensorResolution::High || options.population != lif::Population::Tiles128)
+    {
+        return Err("--model needs the LIF controller, 513x257 sensor, and 8192 neurons".into());
+    }
+    if options.models_dir.is_some() && options.model.is_none() {
+        return Err("--models-dir applies to trials with --model".into());
+    }
+    options.reserve_output = out.is_none();
+    options.out = match out {
+        Some(path) => path,
+        None => default_results_dir()?,
+    };
     Ok(Some(options))
 }
 
@@ -269,7 +293,7 @@ fn procedural_luminance(RenderVec(x, y, z): RenderVec) -> u8 {
 }
 
 fn save_frame(path: &Path, frame: &GrayFrame) -> io::Result<()> {
-    let mut file = BufWriter::new(File::create(path)?);
+    let mut file = BufWriter::new(File::create_new(path)?);
     frame.write_pgm(&mut file)?;
     file.flush()
 }
@@ -280,7 +304,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("menu") => {
             args.next();
             match args.next() {
-                None => menu::run(learning::default_models_dir()),
+                None => {
+                    let root = default_data_parent()?;
+                    fs::create_dir_all(&root).map_err(|error| {
+                        io::Error::new(error.kind(), format!("create data folder {}: {error}", root.display()))
+                    })?;
+                    menu::run(root.join("models"))
+                }
                 Some(arg) if matches!(arg.to_str(), Some("--help" | "-h")) && args.next().is_none() => {
                     println!("{USAGE}");
                     Ok(())
@@ -331,7 +361,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn run(options: Options) -> Result<(), Box<dyn Error>> {
+fn run(mut options: Options) -> Result<(), Box<dyn Error>> {
+    let checkpoint = options.model.as_deref()
+        .map(|source| learning::trial_checkpoint(options.models_dir.clone(), source)).transpose()?;
+    if options.reserve_output {
+        options.out = fresh_output(&options.out, "trial")?;
+    }
+    fs::create_dir_all(&options.out)?;
+    for name in ["start.pgm", "final.pgm", "trial.csv", "lif_predictions.csv", "complete"] {
+        let path = options.out.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(format!("trial output already exists at {}", path.display()).into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut record = File::create_new(options.out.join("run.txt"))?;
+    writeln!(record, "version={}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(record, "ticks={}", options.ticks)?;
+    let [width, height] = options.sensor.dimensions();
+    writeln!(record, "sensor={width}x{height}\nneurons={}", options.population.neurons())?;
+    if let Some(checkpoint) = &checkpoint {
+        writeln!(record, "model={}\nweights_fnv1a64={:016x}", checkpoint.id,
+            checkpoints::weights_fingerprint(&checkpoint.weights))?;
+    }
+    record.flush()?;
     let mut config = WorldConfig::default();
     if options.calibration {
         config.walk_speed = 120.0;
@@ -382,15 +436,22 @@ fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let mut controller = match options.controller {
         ControllerKind::Scripted => Controller::Scripted(GpuStub::connect_for(options.sensor)?),
         ControllerKind::Lif => {
-            let start = Instant::now();
-            let model = lif::calibrate_population(options.sensor, options.population)
-                .ok_or("LIF population is incompatible with the selected sensor")?;
-            println!(
-                "LIF {} neurons, planar calibration in {:.2}s: {} training pairs, {}/{} estimates, MAE {:?} vs constant {:.2}",
-                options.population.neurons(), start.elapsed().as_secs_f64(), model.training_pairs, model.evaluated_pairs,
-                model.held_out_pairs, model.held_out_mae, model.constant_mae,
-            );
-            let mut gpu = LifGpu::connect_population(&model.weights, options.sensor, options.population)?;
+            let weights = if let Some(checkpoint) = checkpoint {
+                println!("Trial model {} ({:016x})", checkpoint.id,
+                    checkpoints::weights_fingerprint(&checkpoint.weights));
+                checkpoint.weights
+            } else {
+                let start = Instant::now();
+                let model = lif::calibrate_population(options.sensor, options.population)
+                    .ok_or("LIF population is incompatible with the selected sensor")?;
+                println!(
+                    "LIF {} neurons, planar calibration in {:.2}s: {} training pairs, {}/{} estimates, MAE {:?} vs constant {:.2}",
+                    options.population.neurons(), start.elapsed().as_secs_f64(), model.training_pairs, model.evaluated_pairs,
+                    model.held_out_pairs, model.held_out_mae, model.constant_mae,
+                );
+                model.weights
+            };
+            let mut gpu = LifGpu::connect_population(&weights, options.sensor, options.population)?;
             if let Some(scene) = raster_scene {
                 let shading = if options.calibration { Shading::Calibration } else { Shading::BakedLight };
                 gpu.attach_raster(scene, settings.range as f32, settings.background, shading, options.pvs)?;
@@ -405,12 +466,11 @@ fn run(options: Options) -> Result<(), Box<dyn Error>> {
     };
     println!("wgpu adapter: {} ({:?}, {:?})", adapter.name, adapter.backend, adapter.device_type);
 
-    fs::create_dir_all(&options.out)?;
     save_frame(&options.out.join("start.pgm"), &frame)?;
-    let mut journal = BufWriter::new(File::create(options.out.join("trial.csv"))?);
+    let mut journal = BufWriter::new(File::create_new(options.out.join("trial.csv"))?);
     writeln!(journal, "from_tick,to_tick,intent,achieved_forward,achieved_up,achieved_right,axial_depth")?;
     let mut predictions = if matches!(&controller, Controller::Lif(_)) {
-        let mut file = BufWriter::new(File::create(options.out.join("lif_predictions.csv"))?);
+        let mut file = BufWriter::new(File::create_new(options.out.join("lif_predictions.csv"))?);
         writeln!(file, "observation_tick,status,predicted_depth,reference_depth,updated")?;
         Some(file)
     } else {
@@ -511,8 +571,22 @@ fn run(options: Options) -> Result<(), Box<dyn Error>> {
             average_ms(physics_time), average_ms(render_time), average_ms(exchange_time), average_ms(trial_time),
         );
     }
+    File::create_new(options.out.join("complete"))?;
     println!("Completed {} ticks. Frames and journal are in {}", state.tick(), options.out.display());
     Ok(())
+}
+
+fn fresh_output(root: &Path, name: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    for index in 1..=u32::MAX {
+        let path = root.join(format!("{name}-{index:03}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "all numbered run directories are in use"))
 }
 
 #[cfg(test)]
@@ -559,11 +633,10 @@ mod tests {
     }
 
     #[test]
-    fn results_default_to_a_workspace_sibling_and_accept_an_override() {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    fn results_default_to_the_portable_root_and_accept_an_override() {
         let root = env::var_os("MANTIS_DATA_DIR").filter(|path| !path.is_empty())
-            .map(PathBuf::from).unwrap_or_else(|| workspace.parent().unwrap_or(workspace).to_path_buf());
-        assert_eq!(options(&[]).out, root.join("mantis-wgpu-results"));
+            .map(PathBuf::from).unwrap_or_else(|| env::current_exe().unwrap().parent().unwrap().join("mantis-data"));
+        assert_eq!(options(&[]).out, root.join("results"));
         assert_eq!(options(&["--out", "my-results"]).out, PathBuf::from("my-results"));
     }
 

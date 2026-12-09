@@ -1,4 +1,4 @@
-use mantis_lab::{
+use crate::{
     Arena, DepthLabel, SensorSettings,
     controller::Intent,
     lif_gpu::{LifGpu, Prediction},
@@ -7,14 +7,15 @@ use mantis_lab::{
 use mantis_world::{Vec3, WorldConfig};
 use std::{error::Error, io, ops::Range};
 
-const TRAIN: &[u8] = include_bytes!("../../../fixtures/vision_hall_train.bsp");
-const HELD_OUT: &[u8] = include_bytes!("../../../fixtures/vision_hall_eval.bsp");
+const TRAIN: &[u8] = include_bytes!("../fixtures/vision_hall_train.bsp");
+const HELD_OUT: &[u8] = include_bytes!("../fixtures/vision_hall_eval.bsp");
 const OFFSETS: [f64; 3] = [0.0, -12.0, 12.0];
 const BRUSH_POSITIONS: [i16; 5] = [-8, -4, 0, 4, 8];
 const HULL_1_HALF_WIDTH: f32 = 16.0;
 
 #[derive(Clone, Copy)]
-pub(super) enum Split {
+#[doc(hidden)]
+pub enum Split {
     Train,
     HeldOut,
 }
@@ -74,16 +75,17 @@ struct Probe {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Motion {
+pub enum Motion {
     Static,
     Moving,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Control {
+pub enum Control {
     #[default]
     Normal,
     NoMotion,
+    ReversedMotion,
     Shuffled,
 }
 
@@ -139,7 +141,8 @@ struct Pose {
     brush_x: i16,
 }
 
-pub(super) struct Hall {
+#[doc(hidden)]
+pub struct Hall {
     split: Split,
     motion: Motion,
     poses: Vec<Pose>,
@@ -207,7 +210,11 @@ impl Hall {
         gpu.reset();
         gpu.exchange_raster_with_brush_x(start.tick(), None, previous_camera, brush_x)?;
         let moved = arena.world().step(&start, probe.intent.action())?;
-        let motion = (control != Control::NoMotion).then_some(&moved.motion);
+        let mut supplied_motion = moved.motion.clone();
+        if control == Control::ReversedMotion {
+            supplied_motion.achieved_body.z = -supplied_motion.achieved_body.z;
+        }
+        let motion = (control != Control::NoMotion).then_some(&supplied_motion);
         let prediction = gpu.exchange_raster_with_brush_x(
             moved.next.tick(), motion, observer.camera(&moved.next)?, brush_x,
         )?;
@@ -219,16 +226,19 @@ impl Hall {
             prediction,
             spawn: probe.position,
             right: moved.motion.achieved_body.z,
+            supplied_right: motion.map_or(0.0, |motion| motion.achieved_body.z),
             reference,
             brush_x: pose.brush_x,
         })
     }
 }
 
-pub(super) struct Sample {
+#[doc(hidden)]
+pub struct Sample {
     pub prediction: Prediction,
     pub spawn: Vec3,
     pub right: f64,
+    pub supplied_right: f64,
     pub reference: f64,
     pub brush_x: i16,
 }
@@ -236,7 +246,7 @@ pub(super) struct Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mantis_lab::controller::SensorResolution;
+    use crate::controller::SensorResolution;
 
     fn config() -> WorldConfig {
         WorldConfig { walk_speed: 120.0, ..WorldConfig::default() }

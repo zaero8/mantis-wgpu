@@ -2,7 +2,7 @@
 
 Project Mantis is a headless simulation built on a simplified Rust port of the Aogera EVO game engine. A synthetic organism receives grayscale images and its achieved body motion. A leaky integrate-and-fire (LIF) neuron controller running in WGSL emits movement intentions. The CPU advances the 3D world, resolves collision, and records reference measurements for the supervisor.
 
-Version **0.2.4** adds checkpoint recovery, records how Visor revisions were trained, and expands held-out evaluation with coverage, fallback error, and motion controls. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. [Changelog](CHANGELOG.md) · [GPU renderer guide](documentation/GPU_RENDERER.md)
+Version **0.2.6** adds portable data storage, exact training resume, and ordinary trials that load a selected model revision. The baseline uses **GPU rasterization at 513 × 257 with 8,192 LIF neurons**. [Release notes](documentation/RELEASE_0.2.6.md) · [Changelog](CHANGELOG.md) · [GPU renderer guide](documentation/GPU_RENDERER.md)
 
 ## Start from the terminal
 
@@ -12,11 +12,11 @@ Use Cargo, a native linker, and a Vulkan-capable driver. The recorded baseline u
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- menu
 ```
 
-Each ordinary menu trial gets a fresh numbered directory under the workspace's sibling `mantis-wgpu-results/`, such as `../mantis-wgpu-results/baseline-001/`. Set `MANTIS_DATA_DIR` to choose a different base for both models and results. On a machine with several Vulkan adapters, set `WGPU_ADAPTER_NAME` to a substring of the adapter name. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
+Each ordinary menu trial gets a fresh numbered directory under `mantis-data/results/` beside the executable, such as `mantis-data/results/baseline-001/`. Set `MANTIS_DATA_DIR` to choose a different base for both models and results. On a machine with several Vulkan adapters, set `WGPU_ADAPTER_NAME` to a substring of the adapter name. Select `h` for help or `q` to quit. From the shell, use `--help`, `--version`, or the [CLI reference](documentation/CLI.md).
 
 ## Train and evaluate Visor
 
-Use **5 Learning** or `learn` to train a model, **6 List saved models** or `models` to browse revisions, and **7 Evaluate a model** or `eval` to score a frozen model. Use a name such as `visor` for the model and an ID such as `visor@1` to select a specific saved checkpoint. The built-in readout starts fitted to synthetic planar depth examples. Checkpoints live under the sibling `models/` directory when launched from the checkout. They can be saved as full snapshots or deltas.
+Use **5 Learning** or `learn` to train a model, **6 List saved models** or `models` to browse revisions, and **7 Evaluate a model** or `eval` to score a frozen model. Use a name such as `visor` for the model and an ID such as `visor@1` to select a specific saved checkpoint. The built-in readout starts fitted to synthetic planar depth examples. Checkpoints live under `mantis-data/models/` beside the executable. They can be saved as full snapshots or deltas.
 
 Start a new `visor` model in the static hall, then evaluate its first saved revision.
 
@@ -30,20 +30,22 @@ cargo run --release --locked -p mantis_lab --bin mantis-wgpu -- \
 
 The moving-brush hall shifts a textured panel between probes. Both images in each probe use the same brush pose. Use `--arena hall-moving` to train and evaluate on that setup. Both halls default to a learning rate of `0.016`. Set `--learning-rate` to test a different rate. [CLI reference](documentation/CLI.md#train-and-evaluate-in-the-vision-hall)
 
-Use `mantis-wgpu models --show visor@1` to inspect a revision. New format 2 checkpoints record the starting revision, arena, learning rate, probe offset, and Vulkan adapter. Mantis 0.2.4 can load existing format 1 models. Reading the new files requires a format 2 reader.
+Use `mantis-wgpu models --revisions` to browse revisions and `mantis-wgpu models --show visor@1` to inspect one. New training checkpoints use format 3. They save the effective arena, learning rate, and next probe for `learn --mode resume`. Formats 1 and 2 remain readable. Use `models --export-full visor@1 --export-to DIR` for a self-contained copy. [Checkpoint compatibility](documentation/RELEASE_0.2.6.md#checkpoint-compatibility)
 
 When comparing revisions, use the same held-out arena, step length, and adapter. Read depth MAE alongside coverage and fallback MAE. Fallback MAE assigns the 64-map-unit constant to probes where the model abstains. [Evaluation flags](documentation/CLI.md#evaluation-metrics-and-controls)
 
-## Run the baseline directly
+## Run a trial directly
 
 ```sh
 cargo run --release --locked -p mantis_lab --bin mantis-wgpu
 ```
 
-The command runs **48 fixed ticks** in the built-in calibration room and writes directly to `../mantis-wgpu-results/`. It prints the adapter, calibration results, and the average time per tick. Use `--out` to choose a directory for a direct run. Reusing a directory overwrites same-named files.
+The command runs **48 fixed ticks** in the built-in calibration room and writes to a numbered trial directory in `mantis-data/results/` beside the executable. It prints the adapter, calibration results, and the average time per tick. Use `--out` to choose a directory for a direct run. Choose a directory without an existing trial. To run a saved revision, use `mantis-wgpu --model visor@1 --ticks 48`.
 
 | Output | Contents |
 | --- | --- |
+| `run.txt` | Trial version, tick count, sensor and population, plus the revision and fingerprint when a model was selected |
+| `complete` | Marker written after the trial outputs are finished |
 | `start.pgm`, `final.pgm` | The initial and final grayscale views |
 | `trial.csv` | The originating and completed tick, selected intention, achieved body motion, and the CPU evaluator's center-ray depth |
 | `lif_predictions.csv` | The LIF status and depth estimate, reference depth, and feedback flag for each observation tick |
