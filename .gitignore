@@ -1,4 +1,25 @@
+# Cargo output and executables copied to the checkout root
 /target/
+/mantis-wgpu-target/
+/mantis-wgpu
+/mantis-wgpu.exe
+/mantis_lab
+/mantis_lab.exe
+
+# Portable runtime data, wherever the executable is launched from
+mantis-data/
+
+# Legacy runtime directories and the documented export destination
+/models/
+/exported-models/
+/mantis-wgpu-memory/
+/mantis-wgpu-results/
+
+# Model-store files written under custom paths
+*.mck
+.training.lock
+
+# Legacy renderer output and Python caches
 /frames/
 /corridor_frames/
 __pycache__/

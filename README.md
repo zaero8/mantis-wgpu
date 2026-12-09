@@ -94,6 +94,18 @@ The stop threshold applies to the controller's estimate. The actual distance can
 
 Online feedback is off by default. When enabled in the calibration room, the CPU evaluator supplies a normalized residual after scoring a valid probe. The observation still consists of luminance and achieved motion. The supervisor retains access to exact depth and world state.
 
+## Build and runtime files in Git
+
+Cargo places its build directory beside the checkout. The executable creates `mantis-data/` beside itself. Keep custom outputs, alternate model stores, and exports inside a `mantis-data/` directory when working inside the checkout. For example, use `--out mantis-data/results/my-trial` or `--export-to mantis-data/exports` from the repository root. These paths and checkpoint files are ignored by Git.
+
+After a bulk stage, review what will be committed.
+
+```sh
+git diff --cached --stat
+```
+
+To check whether previously tracked files now match an ignore rule, run `git ls-files -ci --exclude-standard`. Review each reported path before removing it from the index.
+
 ## Workspace and verification
 
 | Crate | Responsibility |
