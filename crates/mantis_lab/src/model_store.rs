@@ -478,7 +478,7 @@ fn publish(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<Option<io::
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        // Publish only complete files and reject a stale writer's existing revision.
+        // Publication exposes the complete file and fails if the revision already exists.
         fs::hard_link(&temporary, directory.join(name))
     })();
     let _ = fs::remove_file(&temporary);

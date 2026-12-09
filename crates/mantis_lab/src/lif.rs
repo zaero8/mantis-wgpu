@@ -232,7 +232,7 @@ fn motion_features(prev: &[u8], curr: &[u8], grid: MotionGrid, tiles: &[[u32; 4]
     for &tile in tiles {
         let [x0, y0, columns, rows] = tile.map(|component| component as usize);
         let count = columns * rows;
-        // Preserve the legacy literal for the original 144-sample detector.
+        // The 144-sample detector uses the same fixed contrast floor as WGSL.
         let contrast_floor = if count == 144 { 2.88 } else { 0.02 * count as f32 };
         for offset in OFFSETS {
             let mut direction = 0.0;
